@@ -38,7 +38,7 @@ const RECOVERY_CODES_GENERATED_TOPIC: soroban_sdk::Symbol = symbol_short!("rc_ge
 const RECOVERY_SUCCEEDED_TOPIC: soroban_sdk::Symbol = symbol_short!("rc_ok");
 const RECOVERY_RATE_LIMITED_TOPIC: soroban_sdk::Symbol = symbol_short!("rc_rl");
 
-/// Number of one-time recovery codes issued per `generate_sbt_recovery_codes` call.
+/// Number of one-time recovery codes an owner commits per `commit_sbt_recovery_codes` call.
 pub const RECOVERY_CODE_COUNT: u32 = 5;
 /// Recovery attempts allowed per `RECOVERY_ATTEMPT_WINDOW_SECONDS` window, per SBT.
 pub const RECOVERY_MAX_ATTEMPTS: u32 = 5;
@@ -132,6 +132,12 @@ pub enum SbtError {
     EscrowActive = 33,
     /// The escrow agent cannot be the SBT owner; self-escrow is rejected.
     SelfEscrowAgent = 34,
+    /// A commitment set must contain exactly `RECOVERY_CODE_COUNT` hashes.
+    InvalidRecoveryCodeCount = 35,
+    /// The same recovery code hash appears twice in one commitment set.
+    DuplicateRecoveryCode = 36,
+    /// This recovery code hash is already committed to, or was used by, an SBT.
+    RecoveryCodeInUse = 37,
 }
 
 /// Storage key discriminants. All per-token state is keyed by `sbt_id`.
@@ -161,6 +167,9 @@ pub enum DataKey {
     EscrowHistory(u64),
     /// sbt_id -> unused, hashed recovery codes (issue #51).
     RecoveryCodes(u64),
+    /// recovery code hash -> sbt_id that committed it. Kept after the code is
+    /// used, so a spent code cannot be committed again.
+    RecoveryCodeOwner(BytesN<32>),
     /// sbt_id -> recovery attempt rate-limit state (issue #51).
     RecoveryAttempts(u64),
 }
@@ -903,41 +912,61 @@ impl SbtContract {
     // has no `msg.sender` equivalent, so the address regaining control must
     // be passed and authorized explicitly.
     //
-    // Security note: recovery codes are generated with `env.prng()`, which
-    // the Soroban SDK documents as unsuitable for secrets in applications
-    // with low risk tolerance. This is acceptable for the scope of this
-    // feature but should be revisited (e.g. moving to an off-chain-generated,
-    // on-chain-committed scheme) before using this contract to guard
-    // high-value identities.
+    // Codes are generated off-chain by the owner from a cryptographically
+    // secure source, and only their SHA-256 hashes are committed on-chain
+    // (`commit_sbt_recovery_codes`). The contract never receives or returns a
+    // plaintext code before it is spent, so transaction arguments and results
+    // reveal nothing that can be used for recovery. See
+    // docs/sbt-recovery-code-threat-assessment.md for why the on-chain PRNG
+    // was replaced.
 
-    /// Generates `RECOVERY_CODE_COUNT` fresh one-time recovery codes for
-    /// `sbt_id`, returning the plaintext codes. Only their SHA-256 hashes
-    /// are persisted. Owner only.
-    pub fn generate_sbt_recovery_codes(env: Env, sbt_id: u64) -> Vec<BytesN<32>> {
+    /// Commits the owner's recovery code hashes for `sbt_id`. Owner only.
+    ///
+    /// `commitments` must hold exactly `RECOVERY_CODE_COUNT` distinct values,
+    /// each `sha256(code)` for a code the owner generated off-chain. Committing
+    /// replaces any previously committed codes that were not yet used. A hash
+    /// already committed to another SBT, or one that was spent for recovery on
+    /// any SBT, is rejected.
+    pub fn commit_sbt_recovery_codes(env: Env, sbt_id: u64, commitments: Vec<BytesN<32>>) {
         Self::require_owner(&env, sbt_id);
 
-        let prng = env.prng();
-        let mut plaintext_codes: Vec<BytesN<32>> = Vec::new(&env);
-        let mut hashed_codes: Vec<BytesN<32>> = Vec::new(&env);
-
-        for _ in 0..RECOVERY_CODE_COUNT {
-            let raw: [u8; 32] = prng.gen();
-            let code = BytesN::from_array(&env, &raw);
-            let code_bytes: Bytes = code.clone().into();
-            let hash: BytesN<32> = env.crypto().sha256(&code_bytes).into();
-            plaintext_codes.push_back(code);
-            hashed_codes.push_back(hash);
+        if commitments.len() != RECOVERY_CODE_COUNT {
+            panic_with_error!(&env, SbtError::InvalidRecoveryCodeCount);
         }
 
-        env.storage()
+        // Release this SBT's unused commitments first, so the owner can
+        // recommit the same set without tripping the uniqueness check below.
+        let codes_key = DataKey::RecoveryCodes(sbt_id);
+        if let Some(previous) = env
+            .storage()
             .persistent()
-            .set(&DataKey::RecoveryCodes(sbt_id), &hashed_codes);
+            .get::<DataKey, Vec<BytesN<32>>>(&codes_key)
+        {
+            for hash in previous.iter() {
+                env.storage()
+                    .persistent()
+                    .remove(&DataKey::RecoveryCodeOwner(hash));
+            }
+        }
 
-        env.events().publish(
-            (RECOVERY_CODES_GENERATED_TOPIC, sbt_id),
-            hashed_codes.len(),
-        );
-        plaintext_codes
+        for i in 0..commitments.len() {
+            let hash = commitments.get(i).unwrap();
+            for j in (i + 1)..commitments.len() {
+                if commitments.get(j).unwrap() == hash {
+                    panic_with_error!(&env, SbtError::DuplicateRecoveryCode);
+                }
+            }
+            let owner_key = DataKey::RecoveryCodeOwner(hash);
+            if env.storage().persistent().has(&owner_key) {
+                panic_with_error!(&env, SbtError::RecoveryCodeInUse);
+            }
+            env.storage().persistent().set(&owner_key, &sbt_id);
+        }
+
+        env.storage().persistent().set(&codes_key, &commitments);
+
+        env.events()
+            .publish((RECOVERY_CODES_GENERATED_TOPIC, sbt_id), commitments.len());
     }
 
     /// Reclaims `sbt_id` for `new_holder` by redeeming a still-unused

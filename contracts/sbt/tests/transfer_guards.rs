@@ -40,6 +40,22 @@ fn err_of(error: SbtError) -> soroban_sdk::Error {
     soroban_sdk::Error::from_contract_error(error as u32)
 }
 
+/// Commits five recovery code hashes for `sbt_id` and returns the first
+/// plaintext code, as the owner would hold it off-chain.
+fn commit_recovery_codes(f: &Fixture, sbt_id: u64) -> Bytes {
+    let mut hashes: Vec<soroban_sdk::BytesN<32>> = Vec::new(&f.env);
+    let mut first = Bytes::new(&f.env);
+    for i in 0..5u8 {
+        let code = Bytes::from_array(&f.env, &[i + 1; 32]);
+        if i == 0 {
+            first = code.clone();
+        }
+        hashes.push_back(f.env.crypto().sha256(&code).into());
+    }
+    f.client.commit_sbt_recovery_codes(&sbt_id, &hashes);
+    first
+}
+
 fn conditions(env: &Env) -> Bytes {
     Bytes::from_slice(env, b"kyc-complete")
 }
@@ -142,13 +158,12 @@ fn recovery_rejects_escrowed_sbt() {
     let agent = Address::generate(&f.env);
     let new_holder = Address::generate(&f.env);
     let sbt_id = mint(&f, &f.owner);
-    let codes: Vec<soroban_sdk::BytesN<32>> = f.client.generate_sbt_recovery_codes(&sbt_id);
+    let code = commit_recovery_codes(&f, sbt_id);
     f.client.escrow_sbt(&sbt_id, &agent, &conditions(&f.env));
 
-    let code_bytes: Bytes = codes.get(0).unwrap().into();
     let result = f
         .client
-        .try_recover_sbt_with_recovery_code(&sbt_id, &code_bytes, &new_holder);
+        .try_recover_sbt_with_recovery_code(&sbt_id, &code, &new_holder);
     assert_eq!(result, Err(Ok(err_of(SbtError::EscrowActive))));
     assert_eq!(f.client.owner_of(&sbt_id), f.owner);
 }

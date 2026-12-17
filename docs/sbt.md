@@ -79,10 +79,15 @@ applied. Adding a new schema version is a matter of bumping
 Lost SBTs (lost keys, lost devices) can't otherwise be recovered since
 there's no transfer function.
 
-- `generate_sbt_recovery_codes(env, sbt_id) -> Vec<BytesN<32>>` — owner-only,
-  generates a fresh batch of one-time codes and returns the plaintext values
-  once. Only `sha256(code)` is persisted; regenerating replaces (and thus
-  invalidates) any previously issued, unused codes.
+- `commit_sbt_recovery_codes(env, sbt_id, commitments)` — owner-only. The owner
+  generates `RECOVERY_CODE_COUNT` (5) codes off-chain from a cryptographically
+  secure source and submits only their `sha256(code)` hashes. The contract
+  requires exactly 5 distinct hashes, rejects a hash already committed to any
+  SBT, and rejects a hash that was spent for recovery. Committing replaces any
+  unused codes from an earlier call. The contract never receives or returns a
+  plaintext code. See
+  [the threat assessment](sbt-recovery-code-threat-assessment.md) for why the
+  earlier on-chain generation was replaced.
 - `recover_sbt_with_recovery_code(env, sbt_id, recovery_code, new_holder) ->
   bool` — hashes the submitted code, checks it against the stored, unused
   hashes, and on a match reassigns the SBT's holder to `new_holder` and
@@ -97,11 +102,10 @@ there's no transfer function.
   `RecoveryRateLimited` rather than silently failing, so brute-forcing a
   code is bounded.
 
-**Known limitation**: recovery codes are generated with `env.prng()`, which
-the Soroban SDK documents as unsuitable for secrets in low-risk-tolerance
-applications. This is acceptable for the current scope but should be
-revisited (e.g. an off-chain-generated, on-chain-committed scheme) before
-using this contract to guard high-value identities.
+**Owner responsibility**: the contract cannot check how random a committed
+code is. Codes must come from a CSPRNG and be stored offline by the owner.
+A guessable code is a guessable recovery credential; the rate limit above only
+bounds guessing.
 
 ## Error Codes
 
