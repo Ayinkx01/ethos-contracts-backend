@@ -128,7 +128,7 @@ fn passkey_biometric_bind_and_checkin() {
     assert!(found, "Biometric binding should be present on the passkey");
 
     // Verify events were emitted
-    let events = env.events().all();
+    let events = crate::test_event_support::events_all(&env);
     let mut saw_bind = false;
     let mut saw_bio_ci = false;
     for e in events.iter() {
@@ -155,13 +155,13 @@ fn regression_deposit_updates_balance() {
 
     let vault_id = client.create_vault(&owner, &beneficiary, &1000u64, &None);
 
-    let balance_before = client.get_vault_balance(&vault_id);
+    let balance_before = client.get_vault_balance(&vault_id).unwrap();
     assert_eq!(balance_before, 0, "Initial balance should be zero");
 
     let deposit_amount = 100_000i128;
     client.deposit(&vault_id, &owner, &deposit_amount);
 
-    let balance_after = client.get_vault_balance(&vault_id);
+    let balance_after = client.get_vault_balance(&vault_id).unwrap();
     assert_eq!(
         balance_after, deposit_amount,
         "Balance should increase by deposit amount"
@@ -178,11 +178,11 @@ fn regression_withdrawal_updates_balance() {
     let deposit_amount = 100_000i128;
     client.deposit(&vault_id, &owner, &deposit_amount);
 
-    let balance_before = client.get_vault_balance(&vault_id);
+    let balance_before = client.get_vault_balance(&vault_id).unwrap();
     let withdrawal_amount = 30_000i128;
     client.withdraw(&vault_id, &owner, &withdrawal_amount);
 
-    let balance_after = client.get_vault_balance(&vault_id);
+    let balance_after = client.get_vault_balance(&vault_id).unwrap();
     assert_eq!(
         balance_after,
         balance_before - withdrawal_amount,
@@ -221,7 +221,7 @@ fn regression_beneficiary_update_persists() {
     env.ledger().with_mut(|l| l.timestamp += 86_400);
     client.apply_beneficiary_update(&vault_id, &owner);
 
-    let vault = client.get_vault(&vault_id);
+    let vault = client.get_vault(&vault_id).unwrap();
     assert_eq!(
         vault.beneficiary, new_beneficiary,
         "Beneficiary should be updated"
@@ -289,7 +289,7 @@ fn regression_withdrawal_clawback_race_same_ledger_close() {
 
     // Ordering guarantee: the clawback settled exactly once and the withdrawal
     // never settled, so the funds were not double-spent.
-    let balance_after = client.get_vault_balance(&vault_id);
+    let balance_after = client.get_vault_balance(&vault_id).unwrap();
     assert_eq!(
         balance_after,
         deposit_amount - clawback_amount,

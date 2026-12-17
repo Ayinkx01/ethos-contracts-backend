@@ -62,7 +62,7 @@ fn test_create_withdrawal_escrow_requires_owner() {
     assert_eq!(verify_err, ContractError::VaultNotFound);
 
     // Vault balance must be untouched by the rejected call.
-    assert_eq!(client.get_vault_balance(&vault_id), 100_000i128);
+    assert_eq!(client.get_vault_balance(&vault_id).unwrap(), 100_000i128);
 }
 
 #[test]
@@ -75,7 +75,7 @@ fn test_create_withdrawal_escrow_succeeds_for_owner() {
 
     assert!(saw_topic(&env, WITHDRAWAL_ESCROW_CREATED_TOPIC));
     // Escrow creation does not itself move funds out of the vault balance.
-    assert_eq!(client.get_vault_balance(&vault_id), 100_000i128);
+    assert_eq!(client.get_vault_balance(&vault_id).unwrap(), 100_000i128);
 }
 
 // Issue #261: even if an escrow is validly created, an unrelated address must
@@ -96,7 +96,7 @@ fn test_verify_withdrawal_escrow_requires_beneficiary() {
 
     // No transfer should have occurred: balance is unchanged and the escrow
     // is still verifiable by the real beneficiary afterwards.
-    assert_eq!(client.get_vault_balance(&vault_id), 100_000i128);
+    assert_eq!(client.get_vault_balance(&vault_id).unwrap(), 100_000i128);
 }
 
 #[test]
@@ -109,7 +109,7 @@ fn test_verify_withdrawal_escrow_succeeds_for_beneficiary() {
     client.verify_withdrawal_escrow(&vault_id, &beneficiary);
 
     assert!(saw_topic(&env, WITHDRAWAL_ESCROW_VERIFIED_TOPIC));
-    assert_eq!(client.get_vault_balance(&vault_id), 50_000i128);
+    assert_eq!(client.get_vault_balance(&vault_id).unwrap(), 50_000i128);
 
     // The escrow record is removed after verification, so a second attempt
     // must fail with VaultNotFound rather than allowing a double release.
@@ -122,7 +122,7 @@ fn test_verify_withdrawal_escrow_succeeds_for_beneficiary() {
 
 fn saw_topic(env: &Env, topic: soroban_sdk::Symbol) -> bool {
     use soroban_sdk::{IntoVal, TryIntoVal, Val};
-    env.events().all().iter().any(|e| {
+    crate::test_event_support::events_all(&env).iter().any(|e| {
         let topics: soroban_sdk::Vec<Val> = e.1.clone().into_val(env);
         topics
             .get(0)

@@ -1737,6 +1737,7 @@ impl TtlVaultContract {
         slice_data: Bytes,
     ) -> composition_rules::ValidationResult {
         composition_rules::validate_slice_with_rules(&env, slice_id, &slice_data)
+            .unwrap_or_else(|_| panic_with_error!(&env, ContractError::InvalidSlice))
     }
 
     /// Retrieve a single composition rule by ID.
@@ -2080,12 +2081,12 @@ impl TtlVaultContract {
         if caller != vault.owner {
             return Err(ContractError::NotOwner);
         }
-        Ok(slice_failover::register_backup_slice(
+        slice_failover::register_backup_slice(
             &env,
             primary_slice_id,
             backup_slice_id,
             failure_threshold,
-        ))
+        )
     }
 
     /// Get the list of backup slices registered for a primary slice.

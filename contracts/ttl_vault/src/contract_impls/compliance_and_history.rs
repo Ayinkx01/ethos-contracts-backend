@@ -481,6 +481,7 @@ impl TtlVaultContract {
     pub fn create_incremental_snapshot(env: Env, vault_id: u64) -> u32 {
         let vault = Self::load_vault(&env, vault_id);
         incremental_snapshots::create_snapshot(&env, vault_id, &vault)
+            .unwrap_or_else(|e| panic_with_error!(&env, e))
     }
 
     /// Reconstructs the full vault state at snapshot `sequence`.
