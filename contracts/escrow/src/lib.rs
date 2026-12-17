@@ -23,7 +23,10 @@
 //! re-parses the stored blob and enforces every condition on-chain before
 //! releasing credentials.
 
-use soroban_sdk::{contract, contractimpl, contracttype, symbol_short, Address, Bytes, Env, Symbol, Vec};
+use soroban_sdk::xdr::{FromXdr, ToXdr};
+use soroban_sdk::{
+    contract, contractimpl, contracttype, symbol_short, Address, Bytes, Env, Symbol, Vec,
+};
 
 const CONDITIONS_VERSION: u8 = 1;
 const TAG_EXPIRY: u8 = 1;
@@ -99,9 +102,10 @@ pub fn parse_conditions(env: &Env, conditions: &Bytes) -> Vec<EscrowCondition> {
                 parsed.push_back(EscrowCondition::MinTime(t));
             }
             TAG_REQUIRED_SIGNER => {
-                let signer = Address::from_xdr(env, &conditions.slice(offset..conditions.len()));
+                let signer = Address::from_xdr(env, &conditions.slice(offset..conditions.len()))
+                    .unwrap_or_else(|_| panic!("invalid escrow signer address"));
                 // Address XDR length is variable; recompute the consumed bytes.
-                let consumed = signer.to_xdr(env).len();
+                let consumed = signer.clone().to_xdr(env).len();
                 offset += consumed;
                 parsed.push_back(EscrowCondition::RequiredSigner(signer));
             }
@@ -165,7 +169,9 @@ impl EscrowContract {
             conditions,
             released: false,
         };
-        env.storage().persistent().set(&escrow_key(&env, sbt_id), &record);
+        env.storage()
+            .persistent()
+            .set(&escrow_key(&env, sbt_id), &record);
     }
 
     /// Release credentials for `sbt_id`. Every stored condition is evaluated
@@ -198,7 +204,7 @@ mod test {
     fn encode(env: &Env, conditions: &[EscrowCondition]) -> Bytes {
         let mut bytes = Bytes::new(env);
         bytes.push_back(CONDITIONS_VERSION);
-        let mut count: u64 = conditions.len() as u64;
+        let count: u64 = conditions.len() as u64;
         let mut i = 0;
         while i < 8 {
             bytes.push_back(((count >> (56 - i * 8)) & 0xff) as u8);
@@ -216,7 +222,7 @@ mod test {
                 }
                 EscrowCondition::RequiredSigner(addr) => {
                     bytes.push_back(TAG_REQUIRED_SIGNER);
-                    bytes.append(&addr.to_xdr(env));
+                    bytes.append(&addr.clone().to_xdr(env));
                 }
             }
         }

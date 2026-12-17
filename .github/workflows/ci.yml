@@ -93,6 +93,10 @@ jobs:
         id: test
         run: cargo test --package ttl-vault
 
+      # Escrow contract (#1087-#1090): runs its unit tests in CI.
+      - name: Run escrow tests
+        run: cargo test --package escrow
+
       - name: Simulate contract upgrade
         env:
           TTL_VAULT_WASM_PATH: target/wasm32-unknown-unknown/release/ttl_vault.wasm
