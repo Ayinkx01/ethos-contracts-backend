@@ -24,9 +24,7 @@
 //! releasing credentials.
 
 use soroban_sdk::xdr::{FromXdr, ToXdr};
-use soroban_sdk::{
-    contract, contractimpl, contracttype, symbol_short, Address, Bytes, Env, Symbol, Vec,
-};
+use soroban_sdk::{contract, contractimpl, contracttype, Address, Bytes, Env, Vec};
 
 const CONDITIONS_VERSION: u8 = 1;
 const TAG_EXPIRY: u8 = 1;
@@ -54,10 +52,11 @@ pub struct EscrowRecord {
     pub released: bool,
 }
 
-fn escrow_key(env: &Env, sbt_id: u64) -> Symbol {
-    let _ = env;
-    // Symbol keys are limited; encode the id into the storage key namespace.
-    symbol_short!("escrow")
+#[contracttype]
+#[derive(Clone)]
+enum DataKey {
+    /// Escrow record for a given SBT id.
+    Escrow(u64),
 }
 
 fn read_u64(bytes: &Bytes, offset: u32) -> u64 {
@@ -172,20 +171,30 @@ impl EscrowContract {
         // Validate the schema up front; panics on malformed conditions.
         let _ = parse_conditions(&env, &conditions);
 
+        // Never replace an existing escrow. Overwriting would reset `released`
+        // and allow the same credentials to be released twice.
+        let key = DataKey::Escrow(sbt_id);
+        if env.storage().persistent().has(&key) {
+            panic!("escrow already exists for sbt");
+        }
+
         let record = EscrowRecord {
             escrow_agent,
             conditions,
             released: false,
         };
-        env.storage()
-            .persistent()
-            .set(&escrow_key(&env, sbt_id), &record);
+        env.storage().persistent().set(&key, &record);
+    }
+
+    /// Return the escrow record for `sbt_id`, or `None` if there is none.
+    pub fn get_escrow(env: Env, sbt_id: u64) -> Option<EscrowRecord> {
+        env.storage().persistent().get(&DataKey::Escrow(sbt_id))
     }
 
     /// Release credentials for `sbt_id`. Every stored condition is evaluated
     /// on-chain before the release is recorded.
     pub fn atomic_release_credentials(env: Env, sbt_id: u64, signers: Vec<Address>) {
-        let key = escrow_key(&env, sbt_id);
+        let key = DataKey::Escrow(sbt_id);
         let mut record: EscrowRecord = env
             .storage()
             .persistent()
@@ -352,6 +361,55 @@ mod test {
             },
         ]);
         client.atomic_release_credentials(&1, &signers);
+    }
+
+    /// #1084: a second `escrow_sbt` for the same id must fail and must not
+    /// reset the released state of the existing escrow.
+    #[test]
+    fn escrow_sbt_cannot_overwrite_existing_escrow() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_timestamp(100);
+        let agent = Address::generate(&env);
+        let escrow_id = env.register_contract(None, EscrowContract);
+        let client = EscrowContractClient::new(&env, &escrow_id);
+
+        let original = encode(&env, &[EscrowCondition::MinTime(200)]);
+        client.escrow_sbt(&1, &agent, &original);
+
+        env.ledger().set_timestamp(250);
+        let signers: Vec<Address> = Vec::new(&env);
+        client.atomic_release_credentials(&1, &signers);
+        assert!(client.get_escrow(&1).unwrap().released);
+
+        // Attempt to re-create the escrow with empty conditions.
+        let replacement = Bytes::new(&env);
+        assert!(client.try_escrow_sbt(&1, &agent, &replacement).is_err());
+
+        let record = client.get_escrow(&1).unwrap();
+        assert!(record.released);
+        assert_eq!(record.conditions, original);
+
+        // The credentials cannot be released a second time.
+        assert!(client.try_atomic_release_credentials(&1, &signers).is_err());
+    }
+
+    /// #1084: escrows for different SBT ids are stored independently.
+    #[test]
+    fn escrows_are_keyed_by_sbt_id() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let agent = Address::generate(&env);
+        let escrow_id = env.register_contract(None, EscrowContract);
+        let client = EscrowContractClient::new(&env, &escrow_id);
+
+        let first = encode(&env, &[EscrowCondition::MinTime(10)]);
+        let second = encode(&env, &[EscrowCondition::MinTime(20)]);
+        client.escrow_sbt(&1, &agent, &first);
+        client.escrow_sbt(&2, &agent, &second);
+
+        assert_eq!(client.get_escrow(&1).unwrap().conditions, first);
+        assert_eq!(client.get_escrow(&2).unwrap().conditions, second);
     }
 
     #[test]
