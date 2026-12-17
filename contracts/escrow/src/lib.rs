@@ -39,6 +39,13 @@ const TAG_EXPIRY: u8 = 1;
 const TAG_MIN_TIME: u8 = 2;
 const TAG_REQUIRED_SIGNER: u8 = 3;
 
+/// Event topic emitted when an escrow is created (#1089).
+/// Topics: `(EVENT_CREATED, sbt_id)`; data: `escrow_agent`.
+const EVENT_CREATED: Symbol = symbol_short!("esc_crt");
+/// Event topic emitted when an escrow's credentials are released (#1089).
+/// Topics: `(EVENT_RELEASED, sbt_id)`; data: `escrow_agent`.
+const EVENT_RELEASED: Symbol = symbol_short!("esc_rel");
+
 /// Typed representation of a single escrow release condition.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -187,6 +194,8 @@ impl EscrowContract {
         env.storage()
             .persistent()
             .set(&escrow_key(&env, sbt_id), &record);
+        env.events()
+            .publish((EVENT_CREATED, sbt_id), record.escrow_agent.clone());
     }
 
     /// Release credentials for `sbt_id`. Every stored condition is evaluated
@@ -208,13 +217,16 @@ impl EscrowContract {
 
         record.released = true;
         env.storage().persistent().set(&key, &record);
+        env.events()
+            .publish((EVENT_RELEASED, sbt_id), record.escrow_agent.clone());
     }
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
-    use soroban_sdk::testutils::{Address as _, Ledger};
+    use soroban_sdk::testutils::{Address as _, Events as _, Ledger};
+    use soroban_sdk::IntoVal;
 
     fn encode(env: &Env, conditions: &[EscrowCondition]) -> Bytes {
         let mut bytes = Bytes::new(env);
@@ -344,6 +356,39 @@ mod test {
         let mut ok_signers: Vec<Address> = Vec::new(&env);
         ok_signers.push_back(required);
         evaluate_conditions(&env, &conditions, &ok_signers);
+    }
+
+    #[test]
+    fn create_and_release_emit_events() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_timestamp(100);
+        let agent = Address::generate(&env);
+        let contract_id = env.register_contract(None, EscrowContract);
+        let client = EscrowContractClient::new(&env, &contract_id);
+
+        client.escrow_sbt(&7, &agent, &Bytes::new(&env));
+        let created = soroban_sdk::vec![
+            &env,
+            (
+                contract_id.clone(),
+                soroban_sdk::vec![&env, EVENT_CREATED.into_val(&env), 7u64.into_val(&env)],
+                agent.clone().into_val(&env),
+            )
+        ];
+        assert!(env.events().all() == created);
+
+        let signers: Vec<Address> = Vec::new(&env);
+        client.atomic_release_credentials(&7, &signers);
+        let released = soroban_sdk::vec![
+            &env,
+            (
+                contract_id.clone(),
+                soroban_sdk::vec![&env, EVENT_RELEASED.into_val(&env), 7u64.into_val(&env)],
+                agent.clone().into_val(&env),
+            )
+        ];
+        assert!(env.events().all() == released);
     }
 
     #[test]
