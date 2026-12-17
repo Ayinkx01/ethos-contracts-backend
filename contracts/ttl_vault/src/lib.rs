@@ -91,6 +91,7 @@ use types::{
     CHECKIN_POW_TOPIC, CHECKIN_RATE_LIMITED_TOPIC, CHECK_IN_TOPIC,
     CLAIM_VEST_TOPIC, CLIFF_REACHED_TOPIC, CONDITIONS_ACCEPTED_TOPIC, CONFLICT_EXPIRED_TOPIC,
     DEFAULT_PASSKEY_RECOVERY_TIMELOCK_SECONDS,
+    WITHDRAWAL_ROLLBACK_WINDOW_SECONDS,
     DELEGATE_BENEFICIARY_TOPIC, DELEGATE_CHECKIN_TOPIC, DEPOSIT_TOPIC, DISPUTE_FILED_TOPIC,
     DISPUTE_RESOLVED_TOPIC, DUPLICATE_VAULT_TOPIC, EXPIRY_WARNING_THRESHOLD,
     HIBERNATION_ENTERED_TOPIC, HIBERNATION_EXITED_TOPIC, INACTIVITY_PENALTY_TOPIC,
@@ -302,6 +303,8 @@ mod passkey_rotation_timestamp_tests;
 mod upgrade_validation_tests;
 #[cfg(test)]
 mod withdrawal_escrow_tests;
+#[cfg(test)]
+mod withdrawal_rollback_backing_tests;
 // QUARANTINED: this test module calls contract APIs that are not yet
 // implemented in lib.rs (see git history). Re-enable once they exist.
 // #[cfg(test)]
@@ -662,6 +665,8 @@ pub enum ContractError {
     RecoveryNotExpired = 180,
     /// Issue #1049: the recovery timelock has not elapsed, so the passkey cannot activate yet.
     RecoveryTimelockActive = 181,
+    /// Issue #1050: no unconsumed withdrawal within the rollback window covers this amount.
+    NoRollbackableWithdrawal = 182,
 }
 
 #[contract]

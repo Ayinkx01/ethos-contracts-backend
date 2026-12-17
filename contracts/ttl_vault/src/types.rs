@@ -887,6 +887,9 @@ pub struct WithdrawalEscrow {
     pub verified: bool,
 }
 
+/// Issue #1050: how long after a withdrawal it can be rolled back (1 hour).
+pub const WITHDRAWAL_ROLLBACK_WINDOW_SECONDS: u64 = 3_600;
+
 /// Withdrawal rollback entry - Issue #574
 #[contracttype]
 #[derive(Clone)]
