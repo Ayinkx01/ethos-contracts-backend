@@ -108,7 +108,6 @@ impl TtlVaultContract {
         caller: Address,
         new_passkey_hash: BytesN<32>,
         recovery_code: String,
-        contacts: Vec<Address>,
         required: u32,
     ) -> Result<(), ContractError> {
         caller.require_auth();
@@ -116,6 +115,11 @@ impl TtlVaultContract {
         if caller != vault.owner {
             return Err(ContractError::NotOwner);
         }
+        let contacts: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::RecoveryContacts(vault_id))
+            .unwrap_or_else(|| Vec::new(&env));
         if required == 0 || required > contacts.len() {
             return Err(ContractError::InvalidThreshold);
         }
@@ -129,9 +133,6 @@ impl TtlVaultContract {
         env.storage()
             .persistent()
             .set(&DataKey::PasskeyRecoveryRequest(vault_id), &req);
-        env.storage()
-            .persistent()
-            .set(&DataKey::RecoveryContacts(vault_id), &contacts);
         env.events().publish(
             (PASSKEY_RECOVERY_INITIATED_TOPIC, vault_id),
             new_passkey_hash,

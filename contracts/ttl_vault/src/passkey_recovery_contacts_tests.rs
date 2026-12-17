@@ -27,9 +27,9 @@ fn non_owner_cannot_initiate_passkey_recovery() {
     let contact = Address::generate(&env);
     let hash = BytesN::from_array(&env, &[7; 32]);
     let code = String::from_str(&env, "code");
-    let contacts = soroban_sdk::vec![&env, contact];
+    let _contact = contact;
     assert_eq!(
-        client.try_initiate_passkey_recovery(&vault_id, &stranger, &hash, &code, &contacts, &1),
+        client.try_initiate_passkey_recovery(&vault_id, &stranger, &hash, &code, &1),
         Err(Ok(ContractError::NotOwner))
     );
     assert!(client
@@ -43,9 +43,39 @@ fn passkey_recovery_rejects_unsatisfiable_threshold() {
     let contact = Address::generate(&env);
     let hash = BytesN::from_array(&env, &[7; 32]);
     let code = String::from_str(&env, "code");
-    let contacts = soroban_sdk::vec![&env, contact];
+    let _contact = contact;
     assert_eq!(
-        client.try_initiate_passkey_recovery(&vault_id, &owner, &hash, &code, &contacts, &2),
+        client.try_initiate_passkey_recovery(&vault_id, &owner, &hash, &code, &2),
         Err(Ok(ContractError::InvalidThreshold))
     );
+}
+
+#[test]
+fn initiation_uses_stored_contacts_without_changing_them() {
+    let (env, owner, vault_id, client) = setup();
+    let approved = Address::generate(&env);
+    let stranger = Address::generate(&env);
+    let hash = BytesN::from_array(&env, &[9; 32]);
+    let code = String::from_str(&env, "code");
+    let contract = client.address.clone();
+    let contacts = soroban_sdk::vec![&env, approved.clone()];
+    env.as_contract(&contract, || {
+        env.storage()
+            .persistent()
+            .set(&DataKey::RecoveryContacts(vault_id), &contacts);
+    });
+
+    client.initiate_passkey_recovery(&vault_id, &owner, &hash, &code, &1);
+    assert_eq!(
+        client.try_approve_passkey_recovery(&vault_id, &stranger),
+        Err(Ok(ContractError::NotRecoveryContact))
+    );
+    let stored: Vec<Address> = env.as_contract(&contract, || {
+        env.storage()
+            .persistent()
+            .get(&DataKey::RecoveryContacts(vault_id))
+            .unwrap()
+    });
+    assert_eq!(stored, contacts);
+    client.approve_passkey_recovery(&vault_id, &approved);
 }
