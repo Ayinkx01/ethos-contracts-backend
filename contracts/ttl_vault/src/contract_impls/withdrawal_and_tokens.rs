@@ -709,6 +709,15 @@ impl TtlVaultContract {
                 .ok_or(ContractError::InvalidAmount)?
         };
 
+        // Reject zero-value claims explicitly instead of emitting a claim event
+        // and transferring nothing (Issue #1062).
+        if vault.balance <= 0 {
+            return Err(ContractError::InsufficientBalance);
+        }
+        if base_amount <= 0 {
+            return Err(ContractError::InvalidAmount);
+        }
+
         // Determine if all claimable installments are on time.
         // An installment i (1-based from claimed+1) is on time if:
         //   now <= unlock_time + on_time_window_seconds
@@ -739,11 +748,10 @@ impl TtlVaultContract {
             .ok_or(ContractError::InvalidAmount)?;
 
         if vault.balance < total_amount {
-            // If vault can't cover the bonus, pay base only
+            // If vault can't cover the bonus, pay base only. Both `base_amount`
+            // and `vault.balance` are positive (checked above), so `fallback` is
+            // always a positive payout (Issue #1062).
             let fallback = base_amount.min(vault.balance);
-            if vault.balance < fallback {
-                return Err(ContractError::InsufficientBalance);
-            }
             // Pay base without bonus
             let token_client = token::Client::new(&env, &vault.token_address);
             if vault.beneficiaries.is_empty() {

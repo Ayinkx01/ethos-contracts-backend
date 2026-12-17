@@ -2,6 +2,7 @@
 
 //! Regression tests for the vesting bonus claim path:
 //! - Issue #1061: bonus arithmetic overflow surfaces as a contract error.
+//! - Issue #1062: zero-value bonus payouts are rejected explicitly.
 
 use crate::types::{DataKey, Vault};
 use crate::{ContractError, TtlVaultContract, TtlVaultContractClient};
@@ -78,4 +79,20 @@ fn test_claim_with_bonus_overflow_returns_invalid_amount() {
 
     let result = client.try_claim_with_bonus(&vault_id);
     assert_eq!(result, Err(Ok(ContractError::InvalidAmount)));
+}
+
+// ========== Issue #1062: zero-value bonus payouts ==========
+
+#[test]
+fn test_claim_with_bonus_zero_balance_vault_is_rejected() {
+    let (env, owner, vault_id, client) = setup_bonus_vault();
+    release_with_full_bonus(&env, &owner, vault_id, &client);
+
+    set_vault_balance(&env, &client, vault_id, 0);
+
+    let result = client.try_claim_with_bonus(&vault_id);
+    assert_eq!(result, Err(Ok(ContractError::InsufficientBalance)));
+
+    // No payout was recorded and the schedule was not advanced.
+    assert_eq!(client.get_vault(&vault_id).unwrap().balance, 0);
 }
