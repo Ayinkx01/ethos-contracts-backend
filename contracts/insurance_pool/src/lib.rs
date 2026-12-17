@@ -16,7 +16,9 @@
 //!   the reserve, so a claim can be partially paid. The unpaid part stays
 //!   payable under the same coverage until it expires.
 //! * A new coverage may replace an old one only after the old one has expired
-//!   and no claim on it is pending.
+//!   and no claim on it is pending. Its unpaid remainder is settled first: it is
+//!   released from liability and reported with an `ins_exp` event. `settle_expired`
+//!   does the same on its own.
 //! * `Liability` is the sum of `remaining` over all coverages. Free reserve
 //!   (`Reserve - Liability`) is the only capital that may leave the pool
 //!   outside of claim payouts.
@@ -135,6 +137,8 @@ pub enum InsuranceError {
     NoPendingWithdrawal = 16,
     PendingWithdrawalExists = 17,
     TimelockActive = 18,
+    CoverageActive = 19,
+    ClaimPending = 20,
 }
 
 #[contract]
@@ -346,13 +350,13 @@ impl InsurancePool {
             return Err(InsuranceError::InvalidDuration);
         }
         let now = env.ledger().timestamp();
-        if let Some(existing) = Self::read_coverage(&env, vault_id) {
+        if let Some(mut existing) = Self::read_coverage(&env, vault_id) {
             if existing.expires_at > now || existing.pending > 0 {
                 return Err(InsuranceError::CoverageExists);
             }
-            // The old coverage is replaced, so its unpaid remainder no longer
-            // counts as a liability.
-            Self::sub_liability(&env, existing.remaining);
+            // The old coverage is about to be replaced. Settle its unpaid
+            // remainder first so it is released and reported, not dropped.
+            Self::settle_remainder(&env, vault_id, &mut existing);
         }
 
         let premium = Self::premium_for(&env, coverage_amount, duration_secs)?;
@@ -477,6 +481,22 @@ impl InsurancePool {
         Ok(payout)
     }
 
+    /// Releases the unpaid remainder of an expired coverage that has no pending
+    /// claim. Anyone may call it. Emits `ins_exp` with the released amount and
+    /// returns that amount, which is 0 if there was nothing left to release.
+    /// Expired coverage is also settled automatically when it is replaced.
+    pub fn settle_expired(env: Env, vault_id: u64) -> Result<i128, InsuranceError> {
+        let mut coverage =
+            Self::read_coverage(&env, vault_id).ok_or(InsuranceError::CoverageNotFound)?;
+        if env.ledger().timestamp() < coverage.expires_at {
+            return Err(InsuranceError::CoverageActive);
+        }
+        if coverage.pending > 0 {
+            return Err(InsuranceError::ClaimPending);
+        }
+        Ok(Self::settle_remainder(&env, vault_id, &mut coverage))
+    }
+
     /// Coverage held for `vault_id`, if any.
     pub fn get_coverage(env: Env, vault_id: u64) -> Option<Coverage> {
         Self::read_coverage(&env, vault_id)
@@ -587,6 +607,21 @@ impl InsurancePool {
         env.storage()
             .instance()
             .set(&DataKey::Liability, &(Self::liability(env) - amount));
+    }
+
+    /// Writes off the unpaid remainder of `coverage` and removes it from
+    /// liability. The caller must already know the coverage has expired and has
+    /// no pending claim. Returns the amount released.
+    fn settle_remainder(env: &Env, vault_id: u64, coverage: &mut Coverage) -> i128 {
+        let released = coverage.remaining;
+        if released > 0 {
+            Self::sub_liability(env, released);
+            coverage.remaining = 0;
+            Self::write_coverage(env, vault_id, coverage);
+            env.events()
+                .publish((symbol_short!("ins_exp"), vault_id), released);
+        }
+        released
     }
 
     fn free_reserve(env: &Env) -> i128 {

@@ -603,3 +603,71 @@ fn only_admin_can_propose_cancel_or_execute_withdrawals() {
         .is_err());
     assert_eq!(ctx.token().balance(&to), 0);
 }
+
+// ── expired coverage remainder (#1108) ───────────────────────────────────────
+
+#[test]
+fn repurchase_releases_expired_remainder_from_liability() {
+    let ctx = Ctx::new(0);
+    let funder = fund_as(&ctx, 1_000);
+    let owner = ctx.buy(1, 1_000, YEAR);
+    // Pay out 300 so the old coverage has 700 unpaid when it expires.
+    let claim = ctx.client().file_claim(&owner, &1, &300);
+    ctx.client().process_claim(&ctx.admin, &claim, &true);
+    assert_eq!(ctx.client().get_liability(), 700);
+
+    ctx.set_time(START + YEAR);
+    ctx.buy(1, 100, YEAR);
+
+    // Only the new 100 is owed. The old 700 was released, not left in liability.
+    assert_eq!(ctx.client().get_liability(), 100);
+    // Reserve is 700, so free reserve is 600. The old remainder is not counted.
+    assert_eq!(ctx.client().get_free_reserve(), 600);
+    assert!(ctx.client().try_withdraw_funder(&funder, &601).is_err());
+    ctx.client().withdraw_funder(&funder, &600);
+}
+
+#[test]
+fn settle_expired_releases_remainder_once() {
+    let ctx = Ctx::new(0);
+    fund_as(&ctx, 1_000);
+    ctx.buy(1, 1_000, YEAR);
+    assert_eq!(ctx.client().get_free_reserve(), 0);
+
+    ctx.set_time(START + YEAR);
+    assert_eq!(ctx.client().settle_expired(&1), 1_000);
+    assert_eq!(ctx.client().get_liability(), 0);
+    assert_eq!(ctx.client().get_free_reserve(), 1_000);
+    assert_eq!(ctx.client().get_coverage(&1).unwrap().remaining, 0);
+
+    // Nothing is left to release on a second call.
+    assert_eq!(ctx.client().settle_expired(&1), 0);
+}
+
+#[test]
+fn settle_expired_rejects_active_coverage() {
+    let ctx = Ctx::new(0);
+    fund_as(&ctx, 1_000);
+    ctx.buy(1, 1_000, YEAR);
+    ctx.set_time(START + YEAR - 1);
+    assert!(ctx.client().try_settle_expired(&1).is_err());
+    assert_eq!(ctx.client().get_liability(), 1_000);
+}
+
+#[test]
+fn settle_expired_rejects_coverage_with_pending_claim() {
+    let ctx = Ctx::new(0);
+    fund_as(&ctx, 1_000);
+    let owner = ctx.buy(1, 1_000, YEAR);
+    ctx.client().file_claim(&owner, &1, &400);
+
+    ctx.set_time(START + YEAR);
+    assert!(ctx.client().try_settle_expired(&1).is_err());
+    assert_eq!(ctx.client().get_liability(), 1_000);
+}
+
+#[test]
+fn settle_expired_rejects_unknown_vault() {
+    let ctx = Ctx::new(0);
+    assert!(ctx.client().try_settle_expired(&99).is_err());
+}
