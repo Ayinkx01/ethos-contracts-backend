@@ -374,6 +374,12 @@ pub struct ZkVerifierContract;
 
 #[contractimpl]
 impl ZkVerifierContract {
+    /// Semantic version of this contract build, taken from the crate version.
+    /// Lets the backend and operators check which build is deployed.
+    pub fn version(env: Env) -> soroban_sdk::String {
+        soroban_sdk::String::from_str(&env, env!("CARGO_PKG_VERSION"))
+    }
+
     /// Initialize the contract with an admin address.
     pub fn initialize(env: Env, admin: Address) {
         if env.storage().instance().has(&DataKey::Admin) {

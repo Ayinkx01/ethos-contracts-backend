@@ -671,3 +671,25 @@ fn settle_expired_rejects_unknown_vault() {
     let ctx = Ctx::new(0);
     assert!(ctx.client().try_settle_expired(&99).is_err());
 }
+
+// ── version entry point (#1109) ──────────────────────────────────────────────
+
+#[test]
+fn version_matches_crate_version() {
+    let ctx = Ctx::new(RATE_BPS);
+    assert_eq!(
+        ctx.client().version(),
+        soroban_sdk::String::from_str(&ctx.env, env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[test]
+fn version_is_available_before_initialization() {
+    let env = Env::default();
+    let id = env.register_contract(None, InsurancePool);
+    let client = InsurancePoolClient::new(&env, &id);
+    assert_eq!(
+        client.version(),
+        soroban_sdk::String::from_str(&env, env!("CARGO_PKG_VERSION"))
+    );
+}

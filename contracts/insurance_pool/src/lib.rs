@@ -146,6 +146,12 @@ pub struct InsurancePool;
 
 #[contractimpl]
 impl InsurancePool {
+    /// Semantic version of this contract build, taken from the crate version.
+    /// Lets the backend and operators check which build is deployed.
+    pub fn version(env: Env) -> soroban_sdk::String {
+        soroban_sdk::String::from_str(&env, env!("CARGO_PKG_VERSION"))
+    }
+
     /// One-time setup. `premium_rate_bps` is the annual premium rate in basis
     /// points, for example 500 means 5% of coverage per year.
     pub fn initialize(env: Env, admin: Address, token: Address, premium_rate_bps: u32) {
