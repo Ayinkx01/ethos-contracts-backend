@@ -802,11 +802,14 @@ impl TtlVaultContract {
     }
 
     /// Claim available vesting installments for a specific beneficiary - Issue #525
+    ///
+    /// Only the beneficiary may claim their own schedule (Issue #1059).
     pub fn claim_beneficiary_vesting(
         env: Env,
         vault_id: u64,
         beneficiary: Address,
     ) -> Result<i128, ContractError> {
+        beneficiary.require_auth();
         let mut vault = Self::load_vault(&env, vault_id);
         if vault.status != ReleaseStatus::Released {
             return Err(ContractError::AlreadyReleased);

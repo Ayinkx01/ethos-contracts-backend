@@ -70,6 +70,7 @@ pub fn claim_beneficiary_vesting(
 ```
 
 **Constraints:**
+- The `beneficiary` must authorise the call (`beneficiary.require_auth()`). Only the beneficiary can claim their own schedule; the vault owner or any other caller is rejected (Issue #1059)
 - Vault must be in `Released` status
 - A vesting schedule must be attached to this beneficiary
 - Current time must be past `start_time + cliff_period` (if cliff is set)

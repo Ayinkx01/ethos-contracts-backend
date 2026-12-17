@@ -297,3 +297,35 @@ fn test_vesting_large_amounts() {
 
     assert_eq!(claimed, per_install);
 }
+
+// ========== Issue #1059: only the beneficiary may claim ==========
+
+#[test]
+fn test_claim_beneficiary_vesting_requires_beneficiary_auth() {
+    let (env, owner, beneficiary, vault_id, client) = setup_vesting();
+
+    client.set_beneficiary_vesting(
+        &vault_id,
+        &owner,
+        &beneficiary,
+        &100u64,
+        &1u64,
+        &1u32,
+        &0u64,
+    );
+    env.ledger().set_timestamp(100);
+    client.trigger_release(&vault_id);
+
+    // From here on no authorisation is pre-approved, so any `require_auth`
+    // (including the beneficiary's) must be satisfied explicitly.
+    env.set_auths(&[]);
+
+    let result = client.try_claim_beneficiary_vesting(&vault_id, &beneficiary);
+    assert!(
+        result.is_err(),
+        "claim without beneficiary authorisation must fail"
+    );
+
+    // The failed claim must not have moved any funds.
+    assert_eq!(client.get_vault(&vault_id).unwrap().balance, 4_000_000);
+}
