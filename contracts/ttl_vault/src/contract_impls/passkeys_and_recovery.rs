@@ -991,6 +991,21 @@ impl TtlVaultContract {
         if vault.status != ReleaseStatus::Locked {
             return Err(ContractError::AlreadyReleased);
         }
+        const MAX_RECOVERY_CONTACTS: u32 = 10;
+        let key = DataKey::RecoveryContacts(vault_id);
+        let mut contacts: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(&env));
+        if contacts.iter().any(|existing| existing == contact) {
+            return Err(ContractError::DuplicateRecoveryContact);
+        }
+        if contacts.len() >= MAX_RECOVERY_CONTACTS {
+            return Err(ContractError::TooManyRecoveryContacts);
+        }
+        contacts.push_back(contact.clone());
+        env.storage().persistent().set(&key, &contacts);
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);

@@ -24,10 +24,8 @@ fn setup() -> (Env, Address, u64, TtlVaultContractClient<'static>) {
 fn non_owner_cannot_initiate_passkey_recovery() {
     let (env, owner, vault_id, client) = setup();
     let stranger = Address::generate(&env);
-    let contact = Address::generate(&env);
     let hash = BytesN::from_array(&env, &[7; 32]);
     let code = String::from_str(&env, "code");
-    let _contact = contact;
     assert_eq!(
         client.try_initiate_passkey_recovery(&vault_id, &stranger, &hash, &code, &1),
         Err(Ok(ContractError::NotOwner))
@@ -40,10 +38,8 @@ fn non_owner_cannot_initiate_passkey_recovery() {
 #[test]
 fn passkey_recovery_rejects_unsatisfiable_threshold() {
     let (env, owner, vault_id, client) = setup();
-    let contact = Address::generate(&env);
     let hash = BytesN::from_array(&env, &[7; 32]);
     let code = String::from_str(&env, "code");
-    let _contact = contact;
     assert_eq!(
         client.try_initiate_passkey_recovery(&vault_id, &owner, &hash, &code, &2),
         Err(Ok(ContractError::InvalidThreshold))
@@ -59,11 +55,7 @@ fn initiation_uses_stored_contacts_without_changing_them() {
     let code = String::from_str(&env, "code");
     let contract = client.address.clone();
     let contacts = soroban_sdk::vec![&env, approved.clone()];
-    env.as_contract(&contract, || {
-        env.storage()
-            .persistent()
-            .set(&DataKey::RecoveryContacts(vault_id), &contacts);
-    });
+    client.set_recovery_contact(&vault_id, &owner, &approved);
 
     client.initiate_passkey_recovery(&vault_id, &owner, &hash, &code, &1);
     assert_eq!(
@@ -78,4 +70,30 @@ fn initiation_uses_stored_contacts_without_changing_them() {
     });
     assert_eq!(stored, contacts);
     client.approve_passkey_recovery(&vault_id, &approved);
+}
+
+#[test]
+fn owner_contact_setter_persists_and_rejects_duplicates_and_overflow() {
+    let (env, owner, vault_id, client) = setup();
+    let contract = client.address.clone();
+    let first = Address::generate(&env);
+    client.set_recovery_contact(&vault_id, &owner, &first);
+    let stored: Vec<Address> = env.as_contract(&contract, || {
+        env.storage()
+            .persistent()
+            .get(&DataKey::RecoveryContacts(vault_id))
+            .unwrap()
+    });
+    assert_eq!(stored, soroban_sdk::vec![&env, first.clone()]);
+    assert_eq!(
+        client.try_set_recovery_contact(&vault_id, &owner, &first),
+        Err(Ok(ContractError::DuplicateRecoveryContact))
+    );
+    for _ in 1..10 {
+        client.set_recovery_contact(&vault_id, &owner, &Address::generate(&env));
+    }
+    assert_eq!(
+        client.try_set_recovery_contact(&vault_id, &owner, &Address::generate(&env)),
+        Err(Ok(ContractError::TooManyRecoveryContacts))
+    );
 }

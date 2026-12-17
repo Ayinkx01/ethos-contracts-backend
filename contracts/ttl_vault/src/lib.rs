@@ -649,6 +649,8 @@ pub enum ContractError {
     RecoveryRequestExpired = 176,
     RecoveryAlreadyCompleted = 177,
     InvalidRecoveryState = 178,
+    DuplicateRecoveryContact = 179,
+    TooManyRecoveryContacts = 180,
 }
 
 #[contract]
