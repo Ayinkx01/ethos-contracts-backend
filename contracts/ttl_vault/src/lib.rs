@@ -228,6 +228,8 @@ mod beneficiary_auction_escrow_tests;
 #[cfg(test)]
 mod beneficiary_bps_total_tests;
 #[cfg(test)]
+mod vesting_payout_tests;
+#[cfg(test)]
 mod bps_invariant_tests;
 #[cfg(test)]
 mod composition_rules_tests;

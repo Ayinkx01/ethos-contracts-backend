@@ -539,35 +539,12 @@ impl TtlVaultContract {
             return Err(ContractError::InsufficientBalance);
         }
 
-        let token_client = token::Client::new(&env, &vault.token_address);
-
-        if vault.beneficiaries.is_empty() {
-            crate::aml::require_compliant(&env, &vault.beneficiary);
-            token_client.transfer(&env.current_contract_address(), &vault.beneficiary, &amount);
+        Self::pay_installment_to_beneficiaries(&env, &vault, amount, &mut |recipient, share| {
             env.events().publish(
                 (VESTING_CATCHUP_CLAIMED_TOPIC, vault_id),
-                (vault.beneficiary.clone(), amount, claimable),
+                (recipient.clone(), share, claimable),
             );
-        } else {
-            let mut distributed: i128 = 0;
-            let last_idx = vault.beneficiaries.len() - 1;
-            for (i, entry) in vault.beneficiaries.iter().enumerate() {
-                let share = if i as u32 == last_idx {
-                    amount - distributed
-                } else {
-                    amount * (entry.bps as i128) / 10_000
-                };
-                if share > 0 {
-                    crate::aml::require_compliant(&env, &entry.address);
-                    token_client.transfer(&env.current_contract_address(), &entry.address, &share);
-                }
-                distributed += share;
-                env.events().publish(
-                    (VESTING_CATCHUP_CLAIMED_TOPIC, vault_id),
-                    (entry.address.clone(), share, claimable),
-                );
-            }
-        }
+        });
 
         vault.balance -= amount;
         schedule.claimed_installments = new_claimed;
@@ -736,42 +713,17 @@ impl TtlVaultContract {
                 return Err(ContractError::InsufficientBalance);
             }
             // Pay base without bonus
-            let token_client = token::Client::new(&env, &vault.token_address);
-            if vault.beneficiaries.is_empty() {
-                crate::aml::require_compliant(&env, &vault.beneficiary);
-                token_client.transfer(
-                    &env.current_contract_address(),
-                    &vault.beneficiary,
-                    &fallback,
-                );
-                env.events().publish(
-                    (VESTING_BONUS_CLAIMED_TOPIC, vault_id),
-                    (vault.beneficiary.clone(), fallback, 0i128),
-                );
-            } else {
-                let mut distributed: i128 = 0;
-                let last_idx = vault.beneficiaries.len() - 1;
-                for (i, entry) in vault.beneficiaries.iter().enumerate() {
-                    let share = if i as u32 == last_idx {
-                        fallback - distributed
-                    } else {
-                        fallback * (entry.bps as i128) / 10_000
-                    };
-                    if share > 0 {
-                        crate::aml::require_compliant(&env, &entry.address);
-                        token_client.transfer(
-                            &env.current_contract_address(),
-                            &entry.address,
-                            &share,
-                        );
-                    }
-                    distributed += share;
+            Self::pay_installment_to_beneficiaries(
+                &env,
+                &vault,
+                fallback,
+                &mut |recipient, share| {
                     env.events().publish(
                         (VESTING_BONUS_CLAIMED_TOPIC, vault_id),
-                        (entry.address.clone(), share, 0i128),
+                        (recipient.clone(), share, 0i128),
                     );
-                }
-            }
+                },
+            );
             vault.balance -= fallback;
             schedule.claimed_installments = unlocked;
             Self::save_vault(&env, vault_id, &vault);
@@ -787,44 +739,25 @@ impl TtlVaultContract {
             return Ok(fallback);
         }
 
-        let token_client = token::Client::new(&env, &vault.token_address);
-
-        if vault.beneficiaries.is_empty() {
-            crate::aml::require_compliant(&env, &vault.beneficiary);
-            token_client.transfer(
-                &env.current_contract_address(),
-                &vault.beneficiary,
-                &total_amount,
-            );
-            env.events().publish(
-                (VESTING_BONUS_CLAIMED_TOPIC, vault_id),
-                (vault.beneficiary.clone(), total_amount, bonus),
-            );
-        } else {
-            let mut distributed: i128 = 0;
-            let last_idx = vault.beneficiaries.len() - 1;
-            for (i, entry) in vault.beneficiaries.iter().enumerate() {
-                let share = if i as u32 == last_idx {
-                    total_amount - distributed
-                } else {
-                    total_amount * (entry.bps as i128) / 10_000
-                };
-                if share > 0 {
-                    crate::aml::require_compliant(&env, &entry.address);
-                    token_client.transfer(&env.current_contract_address(), &entry.address, &share);
-                }
-                distributed += share;
-                let entry_bonus = if all_on_time {
+        let single = vault.beneficiaries.is_empty();
+        Self::pay_installment_to_beneficiaries(
+            &env,
+            &vault,
+            total_amount,
+            &mut |recipient, share| {
+                let entry_bonus = if single {
+                    bonus
+                } else if all_on_time {
                     share * bonus_cfg.bonus_bps as i128 / (10_000 + bonus_cfg.bonus_bps as i128)
                 } else {
                     0
                 };
                 env.events().publish(
                     (VESTING_BONUS_CLAIMED_TOPIC, vault_id),
-                    (entry.address.clone(), share, entry_bonus),
+                    (recipient.clone(), share, entry_bonus),
                 );
-            }
-        }
+            },
+        );
 
         vault.balance -= total_amount;
         schedule.claimed_installments = unlocked;
