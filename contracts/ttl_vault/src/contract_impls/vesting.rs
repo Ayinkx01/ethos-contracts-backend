@@ -678,6 +678,8 @@ impl TtlVaultContract {
         if vault.balance < amount {
             return Err(ContractError::InsufficientBalance);
         }
+        // Issue #1053: the vault's spending limit caps every release path.
+        Self::ensure_within_spending_limit(&vault, amount)?;
 
         let token_client = token::Client::new(&env, &vault.token_address);
 

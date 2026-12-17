@@ -321,6 +321,9 @@ pub const WITHDRAWAL_RATE_LIMITED_TOPIC: Symbol = symbol_short!("wd_rl");
 // Issue #576: Withdrawal Escrow
 pub const WITHDRAWAL_ESCROW_CREATED_TOPIC: Symbol = symbol_short!("wd_esc");
 pub const WITHDRAWAL_ESCROW_VERIFIED_TOPIC: Symbol = symbol_short!("wd_ver");
+// Issue #1051: reservations are released when an escrow is cancelled or expires.
+pub const WITHDRAWAL_ESCROW_CANCELLED_TOPIC: Symbol = symbol_short!("wd_can");
+pub const WITHDRAWAL_ESCROW_EXPIRED_TOPIC: Symbol = symbol_short!("wd_exp");
 
 // Vault Partial Liquidation Before Release (Ethos-Protocol);
 // Emits (vault_id, amount, ttl_remaining_before). The TTL is intentionally
@@ -869,12 +872,20 @@ pub struct WithdrawalProof {
 }
 
 /// Withdrawal escrow entry - Issue #576
+///
+/// The escrowed `amount` is debited from `vault.balance` when the escrow is created
+/// (Issue #1051), so it is reserved and cannot be withdrawn by any other path.
+/// It is returned to the balance by `cancel_withdrawal_escrow` or
+/// `expire_withdrawal_escrow`, or paid out by `verify_withdrawal_escrow`.
 #[contracttype]
 #[derive(Clone)]
 pub struct WithdrawalEscrow {
     pub vault_id: u64,
     pub amount: i128,
     pub timestamp: u64,
+    /// Ledger timestamp after which the escrow can no longer be verified and
+    /// may be expired to release its reservation.
+    pub expires_at: u64,
     pub beneficiary: Address,
     pub verified: bool,
 }
@@ -932,7 +943,13 @@ pub struct Vault {
     pub max_deposit_amount: Option<i128>,
     /// Withdrawal approval threshold - Issue #404
     pub withdrawal_approval_threshold: Option<i128>,
-    /// Maximum amount releasable per trigger_release call - Issue #382
+    /// Maximum amount paid out by a single release or claim - Issue #382, Issue #1053.
+    ///
+    /// Applies to `trigger_release` (the immediate-release path pays at most the limit),
+    /// `claim_vested_installment`, `claim_with_bonus` (the bonus-inclusive payout) and
+    /// `claim_catchup_vesting`. Vesting claims advance whole installments, so a claim
+    /// whose payout would exceed the limit is rejected with `SpendingLimitExceeded`
+    /// and the schedule is left unchanged; raise or clear the limit to proceed.
     pub spending_limit: Option<i128>,
     /// Penalty in basis points deducted per missed check-in interval
     pub inactivity_penalty_bps: Option<u32>,

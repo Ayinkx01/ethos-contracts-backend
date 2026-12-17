@@ -538,6 +538,8 @@ impl TtlVaultContract {
         if vault.balance < amount {
             return Err(ContractError::InsufficientBalance);
         }
+        // Issue #1053: the vault's spending limit caps catch-up claims too.
+        Self::ensure_within_spending_limit(&vault, amount)?;
 
         let token_client = token::Client::new(&env, &vault.token_address);
 
@@ -735,6 +737,8 @@ impl TtlVaultContract {
             if vault.balance < fallback {
                 return Err(ContractError::InsufficientBalance);
             }
+            // Issue #1053: the vault's spending limit caps bonus claims too.
+            Self::ensure_within_spending_limit(&vault, fallback)?;
             // Pay base without bonus
             let token_client = token::Client::new(&env, &vault.token_address);
             if vault.beneficiaries.is_empty() {
@@ -786,6 +790,9 @@ impl TtlVaultContract {
                 .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
             return Ok(fallback);
         }
+
+        // Issue #1053: the spending limit applies to the bonus-inclusive payout.
+        Self::ensure_within_spending_limit(&vault, total_amount)?;
 
         let token_client = token::Client::new(&env, &vault.token_address);
 
@@ -1736,7 +1743,8 @@ impl TtlVaultContract {
         slice_id: u64,
         slice_data: Bytes,
     ) -> composition_rules::ValidationResult {
-        // The wrapper ABI returns a bare ValidationResult; rule-engine errors surface as InvalidSlice.
+        // The wrapper's ABI returns a bare ValidationResult; any rule-engine error
+        // (malformed data, unknown rule/slice) is surfaced as InvalidSlice.
         composition_rules::validate_slice_with_rules(&env, slice_id, &slice_data)
             .unwrap_or_else(|_| panic_with_error!(&env, ContractError::InvalidSlice))
     }
