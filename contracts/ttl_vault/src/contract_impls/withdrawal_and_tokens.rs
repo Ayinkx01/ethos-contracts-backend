@@ -704,7 +704,9 @@ impl TtlVaultContract {
         let base_amount = if unlocked >= schedule.num_installments {
             vault.balance
         } else {
-            per_installment * claimable as i128
+            per_installment
+                .checked_mul(claimable as i128)
+                .ok_or(ContractError::InvalidAmount)?
         };
 
         // Determine if all claimable installments are on time.
@@ -721,13 +723,20 @@ impl TtlVaultContract {
             }
         }
 
+        // Checked arithmetic so an overflow surfaces as a contract error rather
+        // than aborting the transaction (Issue #1061).
         let bonus = if all_on_time {
-            base_amount * bonus_cfg.bonus_bps as i128 / 10_000
+            base_amount
+                .checked_mul(bonus_cfg.bonus_bps as i128)
+                .map(|scaled| scaled / 10_000)
+                .ok_or(ContractError::InvalidAmount)?
         } else {
             0
         };
 
-        let total_amount = base_amount + bonus;
+        let total_amount = base_amount
+            .checked_add(bonus)
+            .ok_or(ContractError::InvalidAmount)?;
 
         if vault.balance < total_amount {
             // If vault can't cover the bonus, pay base only

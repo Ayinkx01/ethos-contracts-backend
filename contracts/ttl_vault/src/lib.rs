@@ -224,6 +224,8 @@ mod beneficiary_vesting_auction_tests;
 #[cfg(test)]
 mod beneficiary_vesting_tests;
 #[cfg(test)]
+mod vesting_bonus_hardening_tests;
+#[cfg(test)]
 mod bps_invariant_tests;
 #[cfg(test)]
 mod composition_rules_tests;
