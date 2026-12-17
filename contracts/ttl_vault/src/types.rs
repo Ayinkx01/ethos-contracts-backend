@@ -184,6 +184,9 @@ pub const WITHDRAWAL_APPROVAL_DENIED_TOPIC: Symbol = symbol_short!("wd_deny");
 // Issue #563: passkey recovery
 pub const PASSKEY_RECOVERY_INITIATED_TOPIC: Symbol = symbol_short!("pk_rec");
 pub const PASSKEY_RECOVERED_TOPIC: Symbol = symbol_short!("pk_rcvd");
+// Issue #1048: recovery cancellation and expiry
+pub const PASSKEY_RECOVERY_CANCELLED_TOPIC: Symbol = symbol_short!("pk_rcancl");
+pub const PASSKEY_RECOVERY_EXPIRED_TOPIC: Symbol = symbol_short!("pk_rexp");
 // Issue #562: passkey compromise response
 pub const PASSKEY_LOCKOUT_TOPIC: Symbol = symbol_short!("pk_lock");
 pub const PASSKEY_UNLOCKED_TOPIC: Symbol = symbol_short!("pk_unlk");
@@ -1691,12 +1694,19 @@ pub struct PasskeyLockout {
     pub failed_attempts: u32,
 }
 
+/// Issue #1048: how long a pending passkey recovery request stays approvable
+/// after it is initiated (7 days). After this, approvals are rejected and the
+/// request can be cleared with `expire_passkey_recovery`.
+pub const PASSKEY_RECOVERY_WINDOW_SECONDS: u64 = 604_800;
+
 /// Issue #563: Passkey Recovery
 #[contracttype]
 #[derive(Clone)]
 pub struct PasskeyRecoveryRequest {
     pub new_passkey_hash: BytesN<32>,
     pub initiated_at: u64,
+    /// Issue #1048: approvals are accepted only while `now <= expires_at`.
+    pub expires_at: u64,
     pub recovery_code: String,
     pub approved_contacts: Vec<Address>,
     pub required_contacts: u32,

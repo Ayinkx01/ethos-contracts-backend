@@ -104,6 +104,7 @@ use types::{
     PASSKEY_DELEGATED_TOPIC, PASSKEY_DELEGATION_REVOKED_TOPIC, PASSKEY_ESCROWED_TOPIC,
     PASSKEY_ESCROW_CANCELLED_TOPIC, PASSKEY_ESCROW_RELEASED_TOPIC, PASSKEY_EXPIRY_EXTENDED_TOPIC,
     PASSKEY_EXPIRY_WARNING_TOPIC, PASSKEY_LOCKOUT_TOPIC, PASSKEY_RECOVERED_TOPIC,
+    PASSKEY_RECOVERY_CANCELLED_TOPIC, PASSKEY_RECOVERY_EXPIRED_TOPIC, PASSKEY_RECOVERY_WINDOW_SECONDS,
     PASSKEY_RECOVERY_INITIATED_TOPIC, PASSKEY_ROTATION_ENFORCED_TOPIC,
     PASSKEY_ROTATION_REQUIRED_TOPIC, PASSKEY_UNLOCKED_TOPIC, PASSKEY_USAGE_TOPIC, PAUSE_TOPIC,
     PAUSE_VAULT_TOPIC, PING_EXPIRY_TOPIC, POOL_CREATED_TOPIC, PROOF_OF_LIFE_TOPIC,
@@ -295,6 +296,8 @@ mod upgrade_validation_tests;
 mod withdrawal_escrow_tests;
 #[cfg(test)]
 mod passkey_rotation_timestamp_tests;
+#[cfg(test)]
+mod passkey_recovery_hardening_tests;
 // QUARANTINED: this test module calls contract APIs that are not yet
 // implemented in lib.rs (see git history). Re-enable once they exist.
 // #[cfg(test)]
@@ -649,6 +652,10 @@ pub enum ContractError {
     RecoveryRequestExpired = 176,
     RecoveryAlreadyCompleted = 177,
     InvalidRecoveryState = 178,
+    /// Issue #1048: no pending passkey recovery request exists for the vault.
+    RecoveryRequestNotFound = 179,
+    /// Issue #1048: the recovery request has not expired yet.
+    RecoveryNotExpired = 180,
 }
 
 #[contract]

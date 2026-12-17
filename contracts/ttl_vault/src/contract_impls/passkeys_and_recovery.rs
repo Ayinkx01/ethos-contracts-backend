@@ -113,9 +113,11 @@ impl TtlVaultContract {
         if required == 0 || required > contacts.len() {
             return Err(ContractError::InvalidThreshold);
         }
+        let now = env.ledger().timestamp();
         let req = PasskeyRecoveryRequest {
             new_passkey_hash: new_passkey_hash.clone(),
-            initiated_at: env.ledger().timestamp(),
+            initiated_at: now,
+            expires_at: now + PASSKEY_RECOVERY_WINDOW_SECONDS,
             recovery_code,
             approved_contacts: Vec::new(&env),
             required_contacts: required,
@@ -154,6 +156,10 @@ impl TtlVaultContract {
             .persistent()
             .get(&DataKey::PasskeyRecoveryRequest(vault_id))
             .ok_or(ContractError::NotRecoveryContact)?;
+        // Issue #1048: stale requests cannot be approved; see `expire_passkey_recovery`.
+        if env.ledger().timestamp() > req.expires_at {
+            return Err(ContractError::RecoveryRequestExpired);
+        }
         if req.approved_contacts.iter().any(|c| c == caller) {
             return Err(ContractError::AlreadyApproved);
         }
@@ -192,6 +198,69 @@ impl TtlVaultContract {
                 .set(&DataKey::PasskeyRecoveryRequest(vault_id), &req);
         }
         Ok(())
+    }
+
+    /// Issue #1048: the vault owner cancels a pending passkey recovery request.
+    ///
+    /// The request and its recovery contacts are removed, so no contact can approve
+    /// it afterwards. Emits `pk_rcancl` carrying the rejected new passkey hash.
+    ///
+    /// # Errors
+    /// * `ContractError::NotOwner` - If caller is not the vault owner
+    /// * `ContractError::RecoveryRequestNotFound` - If no recovery request is pending
+    pub fn cancel_passkey_recovery(
+        env: Env,
+        vault_id: u64,
+        caller: Address,
+    ) -> Result<(), ContractError> {
+        caller.require_auth();
+        let vault = Self::load_vault(&env, vault_id);
+        if caller != vault.owner {
+            return Err(ContractError::NotOwner);
+        }
+        let req: PasskeyRecoveryRequest = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PasskeyRecoveryRequest(vault_id))
+            .ok_or(ContractError::RecoveryRequestNotFound)?;
+        Self::clear_passkey_recovery(&env, vault_id);
+        env.events().publish(
+            (PASSKEY_RECOVERY_CANCELLED_TOPIC, vault_id),
+            req.new_passkey_hash,
+        );
+        Ok(())
+    }
+
+    /// Issue #1048: clears a passkey recovery request whose approval window has
+    /// passed. Permissionless, so anyone can remove a stale request. Emits `pk_rexp`.
+    ///
+    /// # Errors
+    /// * `ContractError::RecoveryRequestNotFound` - If no recovery request is pending
+    /// * `ContractError::RecoveryNotExpired` - If the request is still inside its window
+    pub fn expire_passkey_recovery(env: Env, vault_id: u64) -> Result<(), ContractError> {
+        let req: PasskeyRecoveryRequest = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PasskeyRecoveryRequest(vault_id))
+            .ok_or(ContractError::RecoveryRequestNotFound)?;
+        if env.ledger().timestamp() <= req.expires_at {
+            return Err(ContractError::RecoveryNotExpired);
+        }
+        Self::clear_passkey_recovery(&env, vault_id);
+        env.events().publish(
+            (PASSKEY_RECOVERY_EXPIRED_TOPIC, vault_id),
+            req.new_passkey_hash,
+        );
+        Ok(())
+    }
+
+    fn clear_passkey_recovery(env: &Env, vault_id: u64) {
+        env.storage()
+            .persistent()
+            .remove(&DataKey::PasskeyRecoveryRequest(vault_id));
+        env.storage()
+            .persistent()
+            .remove(&DataKey::RecoveryContacts(vault_id));
     }
 
     // --- Issue #562: Passkey Compromise Response ---
