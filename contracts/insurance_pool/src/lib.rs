@@ -17,6 +17,16 @@
 //!   payable under the same coverage until it expires.
 //! * A new coverage may replace an old one only after the old one has expired
 //!   and no claim on it is pending.
+//! * `Liability` is the sum of `remaining` over all coverages. Free reserve
+//!   (`Reserve - Liability`) is the only capital that may leave the pool
+//!   outside of claim payouts.
+//! * Funders are tracked per address (`FunderBalance`): each funder may
+//!   withdraw up to their own recorded contribution, and never more than the
+//!   free reserve.
+//! * Admin withdrawals are timelocked: the admin proposes a withdrawal, waits
+//!   `RESERVE_WITHDRAWAL_DELAY_SECS`, then executes it. The admin may cancel a
+//!   proposal in the meantime. The amount is checked against free reserve both
+//!   when proposed and when executed.
 
 #![no_std]
 
@@ -30,6 +40,8 @@ const SECONDS_PER_YEAR: i128 = 365 * 86_400;
 const BPS_DENOMINATOR: i128 = 10_000;
 /// Annual premium rates above 100% are rejected.
 pub const MAX_PREMIUM_RATE_BPS: u32 = 10_000;
+/// Seconds an admin reserve withdrawal must wait between proposal and execution.
+pub const RESERVE_WITHDRAWAL_DELAY_SECS: u64 = 2 * 86_400;
 
 /// Persistent entries are refreshed when they have fewer than this many ledgers
 /// left, and extended to `TTL_EXTEND_TO` ledgers.
@@ -43,9 +55,24 @@ enum DataKey {
     Token,
     PremiumRateBps,
     Reserve,
+    /// Sum of `remaining` across all coverages.
+    Liability,
+    /// Total capital contributed by a funder through `fund_reserve`.
+    FunderBalance(Address),
+    PendingWithdrawal,
     NextClaimId,
     Coverage(u64),
     Claim(u64),
+}
+
+/// An admin reserve withdrawal waiting for its timelock to expire.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingWithdrawal {
+    pub to: Address,
+    pub amount: i128,
+    /// Earliest ledger timestamp at which the withdrawal may be executed.
+    pub ready_at: u64,
 }
 
 /// Coverage held for one vault.
@@ -103,6 +130,11 @@ pub enum InsuranceError {
     ClaimNotFound = 11,
     ClaimNotPending = 12,
     NotAdmin = 13,
+    InsufficientFreeReserve = 14,
+    InsufficientFunderBalance = 15,
+    NoPendingWithdrawal = 16,
+    PendingWithdrawalExists = 17,
+    TimelockActive = 18,
 }
 
 #[contract]
@@ -153,7 +185,130 @@ impl InsurancePool {
         }
         Self::pull_tokens(&env, &funder, amount);
         Self::add_reserve(&env, amount);
+        let balance = Self::funder_balance(&env, &funder)
+            .checked_add(amount)
+            .ok_or(InsuranceError::InvalidAmount)?;
+        env.storage()
+            .persistent()
+            .set(&DataKey::FunderBalance(funder), &balance);
         Ok(())
+    }
+
+    /// Capital a funder has contributed and not yet withdrawn.
+    pub fn get_funder_balance(env: Env, funder: Address) -> i128 {
+        Self::funder_balance(&env, &funder)
+    }
+
+    /// Returns `amount` of a funder's contribution to them. Limited to their
+    /// recorded balance and to the free reserve, so coverage that is in force
+    /// is never left unbacked.
+    pub fn withdraw_funder(env: Env, funder: Address, amount: i128) -> Result<(), InsuranceError> {
+        funder.require_auth();
+        if amount <= 0 {
+            return Err(InsuranceError::InvalidAmount);
+        }
+        let balance = Self::funder_balance(&env, &funder);
+        if amount > balance {
+            return Err(InsuranceError::InsufficientFunderBalance);
+        }
+        if amount > Self::free_reserve(&env) {
+            return Err(InsuranceError::InsufficientFreeReserve);
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::FunderBalance(funder.clone()), &(balance - amount));
+        Self::sub_reserve(&env, amount);
+        Self::push_tokens(&env, &funder, amount);
+        env.events()
+            .publish((symbol_short!("ins_fwd"), funder), amount);
+        Ok(())
+    }
+
+    /// Admin only. Proposes moving `amount` of free reserve to `to` once the
+    /// timelock has passed. Only one proposal may be open at a time.
+    pub fn propose_reserve_withdrawal(
+        env: Env,
+        admin: Address,
+        to: Address,
+        amount: i128,
+    ) -> Result<u64, InsuranceError> {
+        Self::require_admin(&env, &admin)?;
+        if amount <= 0 {
+            return Err(InsuranceError::InvalidAmount);
+        }
+        if env.storage().instance().has(&DataKey::PendingWithdrawal) {
+            return Err(InsuranceError::PendingWithdrawalExists);
+        }
+        if amount > Self::free_reserve(&env) {
+            return Err(InsuranceError::InsufficientFreeReserve);
+        }
+        let ready_at = env
+            .ledger()
+            .timestamp()
+            .saturating_add(RESERVE_WITHDRAWAL_DELAY_SECS);
+        let pending = PendingWithdrawal {
+            to: to.clone(),
+            amount,
+            ready_at,
+        };
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingWithdrawal, &pending);
+        env.events()
+            .publish((symbol_short!("ins_wpr"), to), (amount, ready_at));
+        Ok(ready_at)
+    }
+
+    /// Admin only. Cancels the open reserve withdrawal proposal.
+    pub fn cancel_reserve_withdrawal(env: Env, admin: Address) -> Result<(), InsuranceError> {
+        Self::require_admin(&env, &admin)?;
+        if !env.storage().instance().has(&DataKey::PendingWithdrawal) {
+            return Err(InsuranceError::NoPendingWithdrawal);
+        }
+        env.storage().instance().remove(&DataKey::PendingWithdrawal);
+        env.events().publish((symbol_short!("ins_wcn"),), ());
+        Ok(())
+    }
+
+    /// Admin only. Executes the open reserve withdrawal after its timelock.
+    /// The amount is checked against free reserve again, because new coverage
+    /// may have been bought since the proposal was made.
+    /// Returns the amount transferred.
+    pub fn execute_reserve_withdrawal(env: Env, admin: Address) -> Result<i128, InsuranceError> {
+        Self::require_admin(&env, &admin)?;
+        let pending: PendingWithdrawal = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingWithdrawal)
+            .ok_or(InsuranceError::NoPendingWithdrawal)?;
+        if env.ledger().timestamp() < pending.ready_at {
+            return Err(InsuranceError::TimelockActive);
+        }
+        if pending.amount > Self::free_reserve(&env) {
+            return Err(InsuranceError::InsufficientFreeReserve);
+        }
+        env.storage().instance().remove(&DataKey::PendingWithdrawal);
+        Self::sub_reserve(&env, pending.amount);
+        Self::push_tokens(&env, &pending.to, pending.amount);
+        env.events()
+            .publish((symbol_short!("ins_wex"), pending.to), pending.amount);
+        Ok(pending.amount)
+    }
+
+    /// The open reserve withdrawal proposal, if any.
+    pub fn get_pending_withdrawal(env: Env) -> Option<PendingWithdrawal> {
+        env.storage().instance().get(&DataKey::PendingWithdrawal)
+    }
+
+    /// Sum of `remaining` across all coverages still owed by the pool.
+    pub fn get_liability(env: Env) -> i128 {
+        Self::liability(&env)
+    }
+
+    /// Reserve not committed to outstanding coverage. This is what may be
+    /// withdrawn.
+    pub fn get_free_reserve(env: Env) -> i128 {
+        Self::free_reserve(&env)
     }
 
     /// Premium for `coverage_amount` over `duration_secs` at the current rate.
@@ -195,6 +350,9 @@ impl InsurancePool {
             if existing.expires_at > now || existing.pending > 0 {
                 return Err(InsuranceError::CoverageExists);
             }
+            // The old coverage is replaced, so its unpaid remainder no longer
+            // counts as a liability.
+            Self::sub_liability(&env, existing.remaining);
         }
 
         let premium = Self::premium_for(&env, coverage_amount, duration_secs)?;
@@ -202,6 +360,7 @@ impl InsurancePool {
             Self::pull_tokens(&env, &owner, premium);
             Self::add_reserve(&env, premium);
         }
+        Self::add_liability(&env, coverage_amount);
 
         let coverage = Coverage {
             vault_id,
@@ -249,6 +408,7 @@ impl InsurancePool {
         }
         let requested = loss_amount.min(available);
 
+        // Pending amounts stay inside `remaining`, so liability does not change here.
         coverage.pending += requested;
         Self::write_coverage(&env, vault_id, &coverage);
 
@@ -302,6 +462,7 @@ impl InsurancePool {
             Self::sub_reserve(&env, payout);
         }
         coverage.remaining -= payout;
+        Self::sub_liability(&env, payout);
         claim.paid = payout;
         claim.status = if payout == claim.requested {
             ClaimStatus::Paid
@@ -406,6 +567,37 @@ impl InsurancePool {
         env.storage()
             .instance()
             .set(&DataKey::Reserve, &(Self::reserve(env) - amount));
+    }
+
+    fn liability(env: &Env) -> i128 {
+        env.storage()
+            .instance()
+            .get(&DataKey::Liability)
+            .unwrap_or(0)
+    }
+
+    fn add_liability(env: &Env, amount: i128) {
+        let next = Self::liability(env)
+            .checked_add(amount)
+            .unwrap_or_else(|| panic_with_error!(env, InsuranceError::InvalidAmount));
+        env.storage().instance().set(&DataKey::Liability, &next);
+    }
+
+    fn sub_liability(env: &Env, amount: i128) {
+        env.storage()
+            .instance()
+            .set(&DataKey::Liability, &(Self::liability(env) - amount));
+    }
+
+    fn free_reserve(env: &Env) -> i128 {
+        Self::reserve(env) - Self::liability(env)
+    }
+
+    fn funder_balance(env: &Env, funder: &Address) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::FunderBalance(funder.clone()))
+            .unwrap_or(0)
     }
 
     fn next_claim_id(env: &Env) -> u64 {
