@@ -114,6 +114,12 @@ pub fn parse_conditions(env: &Env, conditions: &Bytes) -> Vec<EscrowCondition> {
         i += 1;
     }
 
+    // Reject bytes appended after the declared conditions (#1087). Without
+    // this check the blob would be accepted with unparsed data attached.
+    if offset != conditions.len() {
+        panic!("escrow conditions have trailing bytes");
+    }
+
     parsed
 }
 
@@ -243,6 +249,15 @@ mod test {
         let conditions = Bytes::new(&env);
         let signers: Vec<Address> = Vec::new(&env);
         evaluate_conditions(&env, &conditions, &signers);
+    }
+
+    #[test]
+    #[should_panic(expected = "escrow conditions have trailing bytes")]
+    fn trailing_bytes_after_declared_conditions_rejected() {
+        let env = Env::default();
+        let mut conditions = encode(&env, &[EscrowCondition::Expiry(200)]);
+        conditions.push_back(0xff);
+        parse_conditions(&env, &conditions);
     }
 
     #[test]
