@@ -105,11 +105,17 @@ impl TtlVaultContract {
     pub fn initiate_passkey_recovery(
         env: Env,
         vault_id: u64,
+        caller: Address,
         new_passkey_hash: BytesN<32>,
         recovery_code: String,
         contacts: Vec<Address>,
         required: u32,
     ) -> Result<(), ContractError> {
+        caller.require_auth();
+        let vault = Self::load_vault(&env, vault_id);
+        if caller != vault.owner {
+            return Err(ContractError::NotOwner);
+        }
         if required == 0 || required > contacts.len() {
             return Err(ContractError::InvalidThreshold);
         }
@@ -1609,9 +1615,7 @@ impl TtlVaultContract {
         for i in 0..code_hashes.len() {
             // Index is bounded by `code_hashes.len()`; surface a typed error
             // rather than panicking if the invariant is ever violated.
-            let code_hash = code_hashes
-                .get(i)
-                .ok_or(ContractError::InvalidBackupCode)?;
+            let code_hash = code_hashes.get(i).ok_or(ContractError::InvalidBackupCode)?;
             codes.push_back(HashedBackupCode {
                 code_hash,
                 used: false,
@@ -1710,9 +1714,7 @@ impl TtlVaultContract {
         // Extend TTL by 30 days
         vault.last_check_in = env.ledger().timestamp();
         Self::save_vault(&env, vault_id, &vault);
-        env.storage()
-            .persistent()
-            .set(&encrypted_key, &codes);
+        env.storage().persistent().set(&encrypted_key, &codes);
         if migrate_legacy {
             env.storage().persistent().remove(&legacy_key);
         }
