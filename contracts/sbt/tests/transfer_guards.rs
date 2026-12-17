@@ -153,3 +153,29 @@ fn recovery_rejects_escrowed_sbt() {
     assert_eq!(result, Err(Ok(err_of(SbtError::EscrowActive))));
     assert_eq!(f.client.owner_of(&sbt_id), f.owner);
 }
+
+// ---- #1096: an owner must not escrow an SBT to themselves ----
+
+#[test]
+fn escrow_rejects_owner_as_escrow_agent() {
+    let f = setup();
+    let sbt_id = mint(&f, &f.owner);
+
+    let result = f
+        .client
+        .try_escrow_sbt(&sbt_id, &f.owner, &conditions(&f.env));
+    assert_eq!(result, Err(Ok(err_of(SbtError::SelfEscrowAgent))));
+    assert!(f.client.get_escrow_status(&sbt_id).is_none());
+}
+
+#[test]
+fn escrow_accepts_distinct_third_party_agent() {
+    let f = setup();
+    let agent = Address::generate(&f.env);
+    let sbt_id = mint(&f, &f.owner);
+
+    let escrow_id = f.client.escrow_sbt(&sbt_id, &agent, &conditions(&f.env));
+    let record = f.client.get_escrow_status(&sbt_id).unwrap();
+    assert_eq!(record.escrow_id, escrow_id);
+    assert_eq!(record.escrow_agent, agent);
+}

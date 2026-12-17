@@ -130,6 +130,8 @@ pub enum SbtError {
     InvalidCompositionGraph = 32,
     /// The SBT is held in an active (unreleased) escrow and cannot change holder.
     EscrowActive = 33,
+    /// The escrow agent cannot be the SBT owner; self-escrow is rejected.
+    SelfEscrowAgent = 34,
 }
 
 /// Storage key discriminants. All per-token state is keyed by `sbt_id`.
@@ -516,7 +518,13 @@ impl SbtContract {
 
     /// Place an SBT in escrow with conditions for release.
     pub fn escrow_sbt(env: Env, sbt_id: u64, escrow_agent: Address, conditions: Bytes) -> u64 {
-        Self::require_owner(&env, sbt_id);
+        let owner = Self::require_owner(&env, sbt_id);
+
+        // An owner acting as their own escrow agent could escrow the credential
+        // to themselves and release it without any third party involved.
+        if escrow_agent == owner {
+            panic_with_error!(&env, SbtError::SelfEscrowAgent);
+        }
 
         if env.storage().persistent().has(&DataKey::Escrow(sbt_id)) {
             panic_with_error!(&env, SbtError::AlreadyInEscrow);
