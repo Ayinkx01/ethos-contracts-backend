@@ -6,8 +6,11 @@
 //! versioned encoding instead of an opaque payload. The format is:
 //!
 //! ```text
-//! [version: u8 = 1][count: u32 BE][condition_0][condition_1]...
+//! [version: u8 = 1][count: u64 BE][condition_0][condition_1]...
 //! ```
+//!
+//! `count` must be at most [`MAX_CONDITIONS`]; larger declared counts are rejected
+//! rather than truncated (#1088).
 //!
 //! Each `condition_i` is `[tag: u8][payload]` where `tag` selects the type:
 //!
@@ -29,6 +32,9 @@ use soroban_sdk::{
 };
 
 const CONDITIONS_VERSION: u8 = 1;
+
+/// Maximum number of conditions a single escrow may declare (#1088).
+pub const MAX_CONDITIONS: u64 = 32;
 const TAG_EXPIRY: u8 = 1;
 const TAG_MIN_TIME: u8 = 2;
 const TAG_REQUIRED_SIGNER: u8 = 3;
@@ -84,9 +90,12 @@ pub fn parse_conditions(env: &Env, conditions: &Bytes) -> Vec<EscrowCondition> {
         panic!("unsupported escrow conditions version");
     }
 
-    let count = read_u64(conditions, 1) as u32;
+    let count = read_u64(conditions, 1);
+    if count > MAX_CONDITIONS {
+        panic!("too many escrow conditions");
+    }
     let mut offset: u32 = 9;
-    let mut i: u32 = 0;
+    let mut i: u64 = 0;
     while i < count {
         let tag = conditions.get(offset).unwrap();
         offset += 1;
@@ -249,6 +258,34 @@ mod test {
         let conditions = Bytes::new(&env);
         let signers: Vec<Address> = Vec::new(&env);
         evaluate_conditions(&env, &conditions, &signers);
+    }
+
+    #[test]
+    #[should_panic(expected = "too many escrow conditions")]
+    fn oversized_condition_count_rejected() {
+        let env = Env::default();
+        // Declared count 2^32 + 1: a u32 truncation would read it as 1 and
+        // silently accept the blob.
+        let mut conditions = Bytes::new(&env);
+        conditions.push_back(CONDITIONS_VERSION);
+        for byte in ((1u64 << 32) + 1).to_be_bytes() {
+            conditions.push_back(byte);
+        }
+        conditions.push_back(TAG_EXPIRY);
+        push_u64(&mut conditions, 200);
+        parse_conditions(&env, &conditions);
+    }
+
+    #[test]
+    fn condition_count_at_maximum_accepted() {
+        let env = Env::default();
+        let mut list: std::vec::Vec<EscrowCondition> = std::vec::Vec::new();
+        for _ in 0..MAX_CONDITIONS {
+            list.push(EscrowCondition::MinTime(0));
+        }
+        let conditions = encode(&env, &list);
+        let parsed = parse_conditions(&env, &conditions);
+        assert_eq!(parsed.len() as u64, MAX_CONDITIONS);
     }
 
     #[test]
