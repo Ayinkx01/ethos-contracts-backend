@@ -50,6 +50,10 @@ pub const DEFAULT_DISPUTE_THRESHOLD: u32 = 3;
 /// to bound persistent-storage growth. See docs/zk-verifier.md, "Credential
 /// Retention Policy".
 pub const MAX_CREDENTIAL_SNAPSHOTS: u32 = 1000;
+/// Most recent verification records kept per proof in
+/// `DataKey::VerificationHistory`. Older records are dropped (#1112). The
+/// `audit_log` events still carry every verification.
+pub const MAX_VERIFICATION_HISTORY: u32 = 100;
 /// Maximum number of hops a credential's parent chain may have. Enforced by
 /// [`ZkVerifierContract::create_derived_credential`] when recursively
 /// validating a parent's ancestry, so that chain walks (and the gas they
@@ -219,9 +223,10 @@ mod keys {
         /// first time a credential_id is associated with a parent via
         /// `create_derived_credential`, and never reassigned thereafter.
         CredentialParent(u64),
-        /// proof_sha256 -> Vec<VerificationRecord>, the append-only
-        /// verification audit log recorded by
-        /// `ZkVerifierContract::record_verification`.
+        /// proof_sha256 -> Vec<VerificationRecord>, the most recent
+        /// `MAX_VERIFICATION_HISTORY` verifications, recorded by
+        /// `ZkVerifierContract::record_verification`. Older entries are
+        /// dropped; the `audit_log` events keep the full trail.
         VerificationHistory(BytesN<32>),
         /// proof_sha256 (of the original, unmasked proof) -> MaskingConfig,
         /// recorded by `ZkVerifierContract::mask_proof_fields`.
@@ -697,12 +702,24 @@ impl ZkVerifierContract {
         exported
     }
 
-    /// Gets the verification history for a proof identified by its hash.
-    /// Returns all verification attempts with timestamps.
+    /// Gets the verification history for a proof identified by its hash,
+    /// oldest first, with timestamps.
+    ///
+    /// The history reveals which proofs were checked, when, and by whom, so
+    /// it is restricted to the admin (#1111). `requester` must authorize the
+    /// call and must be the admin; anyone else is denied with `AccessDenied`.
+    ///
+    /// Only the most recent [`MAX_VERIFICATION_HISTORY`] records are kept
+    /// on-chain (#1112). The full trail is in the `audit_log` events.
     pub fn get_proof_verification_history(
         env: Env,
+        requester: Address,
         proof_hash: BytesN<32>,
     ) -> Vec<VerificationRecord> {
+        requester.require_auth();
+        if !Self::is_admin(&env, &requester) {
+            panic_with_error!(&env, VerifierError::AccessDenied);
+        }
         env.storage()
             .instance()
             .get::<DataKey, Vec<VerificationRecord>>(&DataKey::VerificationHistory(proof_hash))
@@ -995,6 +1012,11 @@ impl ZkVerifierContract {
             verified,
             oracle,
         });
+        // Keep only the most recent records so a frequently re-verified proof
+        // cannot grow its single storage entry without bound (#1112).
+        while history.len() > MAX_VERIFICATION_HISTORY {
+            history.pop_front();
+        }
 
         env.storage()
             .instance()
@@ -1487,3 +1509,6 @@ impl ZkVerifierContract {
 
 #[cfg(test)]
 mod test;
+
+#[cfg(test)]
+mod verification_history_tests;
