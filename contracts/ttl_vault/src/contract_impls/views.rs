@@ -1005,6 +1005,12 @@ impl TtlVaultContract {
             .get::<_, BeneficiaryAuction>(&DataKey::BeneficiaryAuction(vault_id))
             .ok_or(ContractError::AuctionNotFound)?;
 
+        // One-shot: a second call must not re-run winner selection or re-apply
+        // the allocation (Issue #1068).
+        if auction.finalized {
+            return Err(ContractError::AuctionAlreadyFinalized);
+        }
+
         let now = env.ledger().timestamp() as u64;
         if now < auction.end_time {
             return Err(ContractError::AuctionNotEnded);

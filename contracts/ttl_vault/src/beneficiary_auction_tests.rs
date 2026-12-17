@@ -372,3 +372,56 @@ fn test_auction_equal_bids_earliest_wins() {
     let auction = client.get_beneficiary_auction(&vault_id).unwrap();
     assert_eq!(auction.winner, Some(early));
 }
+
+// ========== Issue #1068: finalisation is one-shot ==========
+
+#[test]
+fn test_auction_second_finalize_is_rejected() {
+    let (env, owner, _, vault_id, client) = setup_auction();
+
+    let now = env.ledger().timestamp() as u64;
+    let start = now + 100;
+    let end = start + 604_800u64;
+
+    client.create_beneficiary_auction(&vault_id, &owner, &start, &end, &10_000u32, &100_000i128);
+
+    env.ledger().set_timestamp((start + 10) as u64);
+    let first = Address::generate(&env);
+    client.place_auction_bid(&vault_id, &first, &500_000i128, &5_000u32);
+
+    env.ledger().set_timestamp((end + 1) as u64);
+    client.finalize_beneficiary_auction(&vault_id);
+    let finalized_once = client.get_beneficiary_auction(&vault_id).unwrap();
+
+    // A second call is rejected and leaves the stored result untouched.
+    let err = client
+        .try_finalize_beneficiary_auction(&vault_id)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::AuctionAlreadyFinalized);
+
+    let finalized_twice = client.get_beneficiary_auction(&vault_id).unwrap();
+    assert!(finalized_twice.finalized);
+    assert_eq!(finalized_twice.winner, Some(first));
+    assert_eq!(finalized_twice.winner, finalized_once.winner);
+}
+
+#[test]
+fn test_auction_empty_finalize_is_also_one_shot() {
+    let (env, owner, _, vault_id, client) = setup_auction();
+
+    let now = env.ledger().timestamp() as u64;
+    let start = now + 100;
+    let end = start + 604_800u64;
+
+    client.create_beneficiary_auction(&vault_id, &owner, &start, &end, &10_000u32, &100_000i128);
+
+    env.ledger().set_timestamp((end + 1) as u64);
+    client.finalize_beneficiary_auction(&vault_id);
+
+    let err = client
+        .try_finalize_beneficiary_auction(&vault_id)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::AuctionAlreadyFinalized);
+}

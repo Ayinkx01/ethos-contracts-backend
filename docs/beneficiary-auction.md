@@ -84,7 +84,7 @@ pub fn finalize_beneficiary_auction(env: Env, vault_id: u64) -> Result<(), Contr
 **Constraints:**
 - Auction must exist
 - Current time must be >= `end_time`
-- Can only be called once per auction (idempotent after first call)
+- Can only be called once per auction; a second call returns `AuctionAlreadyFinalized` and changes nothing
 
 **Behavior:**
 - If bids exist: Highest bidder (by `bid_amount`) becomes the winner
@@ -94,6 +94,7 @@ pub fn finalize_beneficiary_auction(env: Env, vault_id: u64) -> Result<(), Contr
 **Errors:**
 - `AuctionNotFound` - No auction for this vault
 - `AuctionNotEnded` - Auction window is still open
+- `AuctionAlreadyFinalized` - The auction was already finalized
 
 ### `get_beneficiary_auction`
 
@@ -242,7 +243,7 @@ The auction uses a **simple highest-bid mechanism**:
    - Store bidder as `winner`
 3. If no bids:
    - Auction finalizes with `winner = None`
-4. Mark auction as finalized (idempotent)
+4. Mark auction as finalized. Finalization is one-shot: a second call fails with `AuctionAlreadyFinalized`, so winner selection and the allocation change are never re-run
 
 **Tie-Breaking:** In the unlikely case of equal bids, the first bid placed wins (earlier index in bids vector).
 
@@ -252,7 +253,7 @@ The auction uses a **simple highest-bid mechanism**:
 - **At/After start_time**: Bidding is allowed
 - **At end_time (exclusive)**: Bidding still allowed (end is exclusive boundary)
 - **After end_time**: No new bids accepted; finalization allowed
-- **Multiple finalizations**: Calling finalize multiple times is safe (idempotent)
+- **Multiple finalizations**: Rejected with `AuctionAlreadyFinalized`; the first finalization's result is final
 
 **Example Timing:**
 ```

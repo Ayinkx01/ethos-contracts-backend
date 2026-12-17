@@ -647,6 +647,8 @@ pub enum ContractError {
     RecoveryRequestExpired = 176,
     RecoveryAlreadyCompleted = 177,
     InvalidRecoveryState = 178,
+    // Issue #1068: a beneficiary auction can only be finalised once
+    AuctionAlreadyFinalized = 179,
 }
 
 #[contract]
