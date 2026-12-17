@@ -1018,21 +1018,20 @@ impl TtlVaultContract {
             return Ok(());
         }
 
-        // Find highest bidder
-        let winner_idx = auction
-            .bids
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, bid)| bid.bid_amount)
-            .map(|(idx, _)| idx)
-            .ok_or(ContractError::AuctionNotFound)?;
-
-        let winner = auction
-            .bids
-            .get(winner_idx.try_into().unwrap())
-            .unwrap()
-            .bidder
-            .clone();
+        // Highest bid wins. Equal bids are settled in favour of the earliest
+        // bid: a later bid only replaces the current leader if it is strictly
+        // higher. (`Iterator::max_by_key` would return the last maximal element.)
+        let mut leading: Option<BeneficiaryAuctionBid> = None;
+        for bid in auction.bids.iter() {
+            let is_new_leader = match &leading {
+                Some(current) => bid.bid_amount > current.bid_amount,
+                None => true,
+            };
+            if is_new_leader {
+                leading = Some(bid);
+            }
+        }
+        let winner = leading.ok_or(ContractError::AuctionNotFound)?.bidder;
         auction.winner = Some(winner.clone());
         auction.finalized = true;
 

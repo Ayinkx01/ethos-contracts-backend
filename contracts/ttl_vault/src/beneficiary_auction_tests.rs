@@ -343,3 +343,32 @@ fn test_auction_finalization_timing() {
     let result = client.try_finalize_beneficiary_auction(&vault_id);
     assert!(result.is_ok());
 }
+
+// ========== Issue #1067: equal bids break ties toward the earliest bid ==========
+
+#[test]
+fn test_auction_equal_bids_earliest_wins() {
+    let (env, owner, _, vault_id, client) = setup_auction();
+
+    let now = env.ledger().timestamp() as u64;
+    let start = now + 100;
+    let end = start + 604_800u64;
+
+    client.create_beneficiary_auction(&vault_id, &owner, &start, &end, &10_000u32, &100_000i128);
+
+    env.ledger().set_timestamp((start + 10) as u64);
+
+    let early = Address::generate(&env);
+    let late = Address::generate(&env);
+    let lower = Address::generate(&env);
+
+    client.place_auction_bid(&vault_id, &early, &900_000i128, &5_000u32);
+    client.place_auction_bid(&vault_id, &lower, &400_000i128, &5_000u32);
+    client.place_auction_bid(&vault_id, &late, &900_000i128, &5_000u32);
+
+    env.ledger().set_timestamp((end + 1) as u64);
+    client.finalize_beneficiary_auction(&vault_id);
+
+    let auction = client.get_beneficiary_auction(&vault_id).unwrap();
+    assert_eq!(auction.winner, Some(early));
+}
