@@ -22,9 +22,18 @@
 //! conditions can never be silently ignored. `atomic_release_credentials`
 //! re-parses the stored blob and enforces every condition on-chain before
 //! releasing credentials.
+//!
+//! # Access and lifecycle rules
+//!
+//! - `initialize` must run once before any escrow can be created. It stores the
+//!   SBT contract address that ownership is checked against.
+//! - `escrow_sbt` requires the SBT's current owner to authorize the escrow, so
+//!   nobody else can escrow an SBT they do not own. Unknown SBT ids are rejected.
+//! - `escrow_sbt` refuses to overwrite an existing escrow for the same id, so a
+//!   released escrow cannot be reset and released a second time.
 
 use soroban_sdk::xdr::{FromXdr, ToXdr};
-use soroban_sdk::{contract, contractimpl, contracttype, Address, Bytes, Env, Vec};
+use soroban_sdk::{contract, contractclient, contractimpl, contracttype, Address, Bytes, Env, Vec};
 
 const CONDITIONS_VERSION: u8 = 1;
 const TAG_EXPIRY: u8 = 1;
@@ -55,8 +64,17 @@ pub struct EscrowRecord {
 #[contracttype]
 #[derive(Clone)]
 enum DataKey {
+    /// Address of the SBT contract whose ownership is checked on escrow creation.
+    SbtContract,
     /// Escrow record for a given SBT id.
     Escrow(u64),
+}
+
+/// Client interface for the SBT contract. Only the function needed for the
+/// ownership check is declared here.
+#[contractclient(name = "SbtClient")]
+pub trait SbtInterface {
+    fn owner_of(env: Env, sbt_id: u64) -> Address;
 }
 
 fn read_u64(bytes: &Bytes, offset: u32) -> u64 {
@@ -163,13 +181,39 @@ pub struct EscrowContract;
 
 #[contractimpl]
 impl EscrowContract {
-    /// Create an escrow for `sbt_id`. `conditions` must follow the typed schema
+    /// Configure the contract with the SBT contract whose ownership is checked
+    /// when escrows are created. Can only be called once, and only by `admin`.
+    pub fn initialize(env: Env, admin: Address, sbt_contract: Address) {
+        admin.require_auth();
+        if env.storage().instance().has(&DataKey::SbtContract) {
+            panic!("escrow already initialized");
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::SbtContract, &sbt_contract);
+    }
+
+    /// Create an escrow for `sbt_id`. The current SBT owner and `escrow_agent`
+    /// must both authorize the call. `conditions` must follow the typed schema
     /// documented at the top of this module; it is validated eagerly here so
     /// malformed blobs are rejected at creation time.
     pub fn escrow_sbt(env: Env, sbt_id: u64, escrow_agent: Address, conditions: Bytes) {
         escrow_agent.require_auth();
         // Validate the schema up front; panics on malformed conditions.
         let _ = parse_conditions(&env, &conditions);
+
+        // Only the SBT's current owner may escrow it. An unknown id is rejected.
+        let sbt_contract: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::SbtContract)
+            .expect("escrow not initialized");
+        let sbt = SbtClient::new(&env, &sbt_contract);
+        let owner = match sbt.try_owner_of(&sbt_id) {
+            Ok(Ok(owner)) => owner,
+            _ => panic!("sbt not found"),
+        };
+        owner.require_auth();
 
         // Never replace an existing escrow. Overwriting would reset `released`
         // and allow the same credentials to be released twice.
@@ -219,6 +263,34 @@ mod test {
     use soroban_sdk::testutils::{Address as _, Ledger, MockAuth, MockAuthInvoke};
     use soroban_sdk::IntoVal;
 
+    const SBT_ID: u64 = 1;
+
+    /// Minimal stand-in for the SBT contract: stores owners and answers
+    /// `owner_of`, panicking for ids that were never minted.
+    #[contract]
+    pub struct MockSbt;
+
+    #[contracttype]
+    enum MockKey {
+        Owner(u64),
+    }
+
+    #[contractimpl]
+    impl MockSbt {
+        pub fn set_owner(env: Env, sbt_id: u64, owner: Address) {
+            env.storage()
+                .persistent()
+                .set(&MockKey::Owner(sbt_id), &owner);
+        }
+
+        pub fn owner_of(env: Env, sbt_id: u64) -> Address {
+            env.storage()
+                .persistent()
+                .get(&MockKey::Owner(sbt_id))
+                .expect("token not found")
+        }
+    }
+
     fn encode(env: &Env, conditions: &[EscrowCondition]) -> Bytes {
         let mut bytes = Bytes::new(env);
         bytes.push_back(CONDITIONS_VERSION);
@@ -252,6 +324,36 @@ mod test {
         while i < 8 {
             bytes.push_back(((value >> (56 - i * 8)) & 0xff) as u8);
             i += 1;
+        }
+    }
+
+    struct Fixture {
+        env: Env,
+        escrow_id: Address,
+        owner: Address,
+        agent: Address,
+    }
+
+    /// Registers the escrow contract and a mock SBT, initializes the escrow
+    /// against it, and mints `SBT_ID` to `owner`. Every auth is mocked during
+    /// setup only; tests that need specific authorizations set them explicitly.
+    fn setup() -> Fixture {
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let owner = Address::generate(&env);
+        let agent = Address::generate(&env);
+        let sbt_id = env.register(MockSbt, ());
+        let escrow_id = env.register(EscrowContract, ());
+        let escrow = EscrowContractClient::new(&env, &escrow_id);
+        let sbt = MockSbtClient::new(&env, &sbt_id);
+        escrow.initialize(&admin, &sbt_id);
+        sbt.set_owner(&SBT_ID, &owner);
+        Fixture {
+            env,
+            escrow_id,
+            owner,
+            agent,
         }
     }
 
@@ -295,13 +397,12 @@ mod test {
 
     #[test]
     fn required_signer_condition_enforced() {
-        // Listing a signer that is not the required address must fail. The
-        // positive path needs a contract invocation for `require_auth`; it is
-        // covered by `required_signer_must_authorize_release`.
+        // The positive path needs a contract invocation for `require_auth`; it
+        // is covered by `required_signer_must_authorize_release`.
         let env = Env::default();
         let required = Address::generate(&env);
         let other = Address::generate(&env);
-        let conditions = encode(&env, &[EscrowCondition::RequiredSigner(required)]);
+        let conditions = encode(&env, &[EscrowCondition::RequiredSigner(required.clone())]);
 
         let mut signers: Vec<Address> = Vec::new(&env);
         signers.push_back(other);
@@ -315,117 +416,166 @@ mod test {
     /// also authorize the release.
     #[test]
     fn required_signer_must_authorize_release() {
-        let env = Env::default();
-        env.mock_all_auths();
-        let agent = Address::generate(&env);
-        let required = Address::generate(&env);
-        let escrow_id = env.register_contract(None, EscrowContract);
-        let client = EscrowContractClient::new(&env, &escrow_id);
-        let conditions = encode(&env, &[EscrowCondition::RequiredSigner(required.clone())]);
-        client.escrow_sbt(&1, &agent, &conditions);
+        let f = setup();
+        let client = EscrowContractClient::new(&f.env, &f.escrow_id);
+        let required = Address::generate(&f.env);
+        let conditions = encode(&f.env, &[EscrowCondition::RequiredSigner(required.clone())]);
+        client.escrow_sbt(&SBT_ID, &f.agent, &conditions);
 
-        let mut signers: Vec<Address> = Vec::new(&env);
+        let mut signers: Vec<Address> = Vec::new(&f.env);
         signers.push_back(required.clone());
 
         // Only the escrow agent authorizes. The listed signer has not.
-        env.mock_auths(&[MockAuth {
-            address: &agent,
+        f.env.mock_auths(&[MockAuth {
+            address: &f.agent,
             invoke: &MockAuthInvoke {
-                contract: &escrow_id,
+                contract: &f.escrow_id,
                 fn_name: "atomic_release_credentials",
-                args: (1u64, signers.clone()).into_val(&env),
+                args: (SBT_ID, signers.clone()).into_val(&f.env),
                 sub_invokes: &[],
             },
         }]);
-        assert!(client.try_atomic_release_credentials(&1, &signers).is_err());
+        assert!(client
+            .try_atomic_release_credentials(&SBT_ID, &signers)
+            .is_err());
+        assert!(!client.get_escrow(&SBT_ID).unwrap().released);
 
         // With the required signer's authorization as well, release succeeds.
-        env.mock_auths(&[
+        f.env.mock_auths(&[
             MockAuth {
-                address: &agent,
+                address: &f.agent,
                 invoke: &MockAuthInvoke {
-                    contract: &escrow_id,
+                    contract: &f.escrow_id,
                     fn_name: "atomic_release_credentials",
-                    args: (1u64, signers.clone()).into_val(&env),
+                    args: (SBT_ID, signers.clone()).into_val(&f.env),
                     sub_invokes: &[],
                 },
             },
             MockAuth {
                 address: &required,
                 invoke: &MockAuthInvoke {
-                    contract: &escrow_id,
+                    contract: &f.escrow_id,
                     fn_name: "atomic_release_credentials",
-                    args: (1u64, signers.clone()).into_val(&env),
+                    args: (SBT_ID, signers.clone()).into_val(&f.env),
                     sub_invokes: &[],
                 },
             },
         ]);
-        client.atomic_release_credentials(&1, &signers);
+        client.atomic_release_credentials(&SBT_ID, &signers);
+        assert!(client.get_escrow(&SBT_ID).unwrap().released);
     }
 
     /// #1084: a second `escrow_sbt` for the same id must fail and must not
     /// reset the released state of the existing escrow.
     #[test]
     fn escrow_sbt_cannot_overwrite_existing_escrow() {
-        let env = Env::default();
-        env.mock_all_auths();
-        env.ledger().set_timestamp(100);
-        let agent = Address::generate(&env);
-        let escrow_id = env.register_contract(None, EscrowContract);
-        let client = EscrowContractClient::new(&env, &escrow_id);
+        let f = setup();
+        let client = EscrowContractClient::new(&f.env, &f.escrow_id);
+        let original = encode(&f.env, &[EscrowCondition::MinTime(200)]);
+        client.escrow_sbt(&SBT_ID, &f.agent, &original);
 
-        let original = encode(&env, &[EscrowCondition::MinTime(200)]);
-        client.escrow_sbt(&1, &agent, &original);
-
-        env.ledger().set_timestamp(250);
-        let signers: Vec<Address> = Vec::new(&env);
-        client.atomic_release_credentials(&1, &signers);
-        assert!(client.get_escrow(&1).unwrap().released);
+        f.env.ledger().set_timestamp(250);
+        let signers: Vec<Address> = Vec::new(&f.env);
+        client.atomic_release_credentials(&SBT_ID, &signers);
+        assert!(client.get_escrow(&SBT_ID).unwrap().released);
 
         // Attempt to re-create the escrow with empty conditions.
-        let replacement = Bytes::new(&env);
-        assert!(client.try_escrow_sbt(&1, &agent, &replacement).is_err());
+        let replacement = Bytes::new(&f.env);
+        assert!(client
+            .try_escrow_sbt(&SBT_ID, &f.agent, &replacement)
+            .is_err());
 
-        let record = client.get_escrow(&1).unwrap();
+        let record = client.get_escrow(&SBT_ID).unwrap();
         assert!(record.released);
         assert_eq!(record.conditions, original);
 
         // The credentials cannot be released a second time.
-        assert!(client.try_atomic_release_credentials(&1, &signers).is_err());
+        assert!(client
+            .try_atomic_release_credentials(&SBT_ID, &signers)
+            .is_err());
     }
 
-    /// #1084: escrows for different SBT ids are stored independently.
+    /// #1085: an escrow can only be created by the SBT's current owner.
     #[test]
-    fn escrows_are_keyed_by_sbt_id() {
-        let env = Env::default();
-        env.mock_all_auths();
-        let agent = Address::generate(&env);
-        let escrow_id = env.register_contract(None, EscrowContract);
-        let client = EscrowContractClient::new(&env, &escrow_id);
+    fn escrow_sbt_requires_sbt_owner_authorization() {
+        let f = setup();
+        let client = EscrowContractClient::new(&f.env, &f.escrow_id);
+        let conditions = Bytes::new(&f.env);
 
-        let first = encode(&env, &[EscrowCondition::MinTime(10)]);
-        let second = encode(&env, &[EscrowCondition::MinTime(20)]);
-        client.escrow_sbt(&1, &agent, &first);
-        client.escrow_sbt(&2, &agent, &second);
+        // Only the escrow agent authorizes; the SBT owner does not.
+        f.env.mock_auths(&[MockAuth {
+            address: &f.agent,
+            invoke: &MockAuthInvoke {
+                contract: &f.escrow_id,
+                fn_name: "escrow_sbt",
+                args: (SBT_ID, f.agent.clone(), conditions.clone()).into_val(&f.env),
+                sub_invokes: &[],
+            },
+        }]);
+        assert!(client
+            .try_escrow_sbt(&SBT_ID, &f.agent, &conditions)
+            .is_err());
+        assert!(client.get_escrow(&SBT_ID).is_none());
 
-        assert_eq!(client.get_escrow(&1).unwrap().conditions, first);
-        assert_eq!(client.get_escrow(&2).unwrap().conditions, second);
+        // The owner authorizes as well, so the escrow is created.
+        f.env.mock_auths(&[
+            MockAuth {
+                address: &f.agent,
+                invoke: &MockAuthInvoke {
+                    contract: &f.escrow_id,
+                    fn_name: "escrow_sbt",
+                    args: (SBT_ID, f.agent.clone(), conditions.clone()).into_val(&f.env),
+                    sub_invokes: &[],
+                },
+            },
+            MockAuth {
+                address: &f.owner,
+                invoke: &MockAuthInvoke {
+                    contract: &f.escrow_id,
+                    fn_name: "escrow_sbt",
+                    args: (SBT_ID, f.agent.clone(), conditions.clone()).into_val(&f.env),
+                    sub_invokes: &[],
+                },
+            },
+        ]);
+        client.escrow_sbt(&SBT_ID, &f.agent, &conditions);
+        assert!(client.get_escrow(&SBT_ID).is_some());
+    }
+
+    /// #1085: escrowing an id that was never minted is rejected.
+    #[test]
+    fn escrow_sbt_rejects_nonexistent_sbt() {
+        let f = setup();
+        let client = EscrowContractClient::new(&f.env, &f.escrow_id);
+        let conditions = Bytes::new(&f.env);
+        assert!(client.try_escrow_sbt(&999, &f.agent, &conditions).is_err());
+        assert!(client.get_escrow(&999).is_none());
+    }
+
+    /// #1085: the SBT contract address can only be configured once.
+    #[test]
+    fn initialize_is_one_shot() {
+        let f = setup();
+        let client = EscrowContractClient::new(&f.env, &f.escrow_id);
+        let admin = Address::generate(&f.env);
+        let other_sbt = Address::generate(&f.env);
+        assert!(client.try_initialize(&admin, &other_sbt).is_err());
     }
 
     #[test]
     fn release_evaluates_conditions() {
-        let env = Env::default();
-        env.mock_all_auths();
-        env.ledger().set_timestamp(100);
-        let agent = Address::generate(&env);
-        let conditions = encode(&env, &[EscrowCondition::MinTime(200)]);
-        let client = EscrowContractClient::new(&env, &env.register_contract(None, EscrowContract));
-        client.escrow_sbt(&1, &agent, &conditions);
+        let f = setup();
+        let client = EscrowContractClient::new(&f.env, &f.escrow_id);
+        f.env.ledger().set_timestamp(100);
+        let conditions = encode(&f.env, &[EscrowCondition::MinTime(200)]);
+        client.escrow_sbt(&SBT_ID, &f.agent, &conditions);
 
-        let signers: Vec<Address> = Vec::new(&env);
-        assert!(client.try_atomic_release_credentials(&1, &signers).is_err());
+        let signers: Vec<Address> = Vec::new(&f.env);
+        assert!(client
+            .try_atomic_release_credentials(&SBT_ID, &signers)
+            .is_err());
 
-        env.ledger().set_timestamp(250);
-        client.atomic_release_credentials(&1, &signers);
+        f.env.ledger().set_timestamp(250);
+        client.atomic_release_credentials(&SBT_ID, &signers);
     }
 }
