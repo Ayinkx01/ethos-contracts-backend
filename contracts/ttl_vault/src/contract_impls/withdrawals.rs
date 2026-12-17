@@ -524,6 +524,7 @@ impl TtlVaultContract {
             vault_ttl_ledgers(vault.check_in_interval as u64),
         );
 
+        crate::state_events::emit_state_changed(&env, Some(vault_id), Some(caller.clone()), "withdrawal_rate_limit");
         Ok(())
     }
 

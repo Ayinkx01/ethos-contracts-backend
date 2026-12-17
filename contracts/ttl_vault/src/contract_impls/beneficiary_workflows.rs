@@ -215,6 +215,7 @@ impl TtlVaultContract {
 
         entry.approved_by_owner = true;
         env.storage().persistent().set(&key, &entry);
+        crate::state_events::emit_state_changed(&env, Some(vault_id), None, "conditional_acceptance");
         Ok(())
     }
 
@@ -260,6 +261,7 @@ impl TtlVaultContract {
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        crate::state_events::emit_state_changed(&env, Some(vault_id), None, "acceptance_deadline");
         Ok(())
     }
 
@@ -574,6 +576,7 @@ impl TtlVaultContract {
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        crate::state_events::emit_state_changed(&env, Some(vault_id), Some(caller.clone()), "multisig_config");
         Ok(())
     }
 
@@ -2194,6 +2197,7 @@ impl TtlVaultContract {
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        crate::state_events::emit_state_changed(&env, Some(vault_id), Some(caller.clone()), "release_vote_threshold");
         Ok(())
     }
 

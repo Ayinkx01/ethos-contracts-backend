@@ -41,6 +41,7 @@ impl TtlVaultContract {
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        crate::state_events::emit_state_changed(&env, None, Some(admin.clone()), "initialize");
     }
 
     /// Pauses the contract, blocking all state-changing operations (Issue #814).
@@ -300,6 +301,7 @@ impl TtlVaultContract {
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        crate::state_events::emit_state_changed(&env, None, crate::state_events::admin_actor(&env), "token_whitelist");
     }
 
     /// Gets the canonical token address for a registered wrapped token.
@@ -405,15 +407,48 @@ impl TtlVaultContract {
     ///
     /// # Panics
     /// * Panics if the caller is not the admin
-    pub fn register_bridge(env: Env, chain_id: u32, bridge_address: Address) {
+    /// Proposes registering a bridge for a supported chain (issue #1073).
+    ///
+    /// The bridge does not become active immediately. It is staged as a
+    /// pending proposal and only takes effect when `apply_bridge` is called
+    /// after `BRIDGE_REGISTRATION_TIMELOCK` has elapsed, the same delay used
+    /// for protocol configuration changes. Admin-only.
+    ///
+    /// # Arguments
+    /// * `env` - The Soroban environment
+    /// * `chain_id` - A chain ID from `SUPPORTED_BRIDGE_CHAIN_IDS`
+    /// * `bridge_address` - The bridge contract on that chain
+    ///
+    /// # Panics
+    /// * Panics if the caller is not the admin
+    /// * Panics if `chain_id` is not in the supported allowlist
+    /// * Panics if an active bridge already exists for `chain_id`; it must be
+    ///   deactivated with `deactivate_bridge` before it can be replaced
+    pub fn propose_bridge(env: Env, chain_id: u32, bridge_address: Address) {
         Self::require_admin(&env);
-        let config = BridgeConfig {
-            chain_id,
-            bridge_address: bridge_address.clone(),
-            is_active: true,
+        if !SUPPORTED_BRIDGE_CHAIN_IDS.contains(&chain_id) {
+            panic_with_error!(&env, ContractError::BridgeChainNotSupported);
+        }
+        if let Some(existing) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, BridgeConfig>(&DataKey::BridgeConfig(chain_id))
+        {
+            if existing.is_active {
+                panic_with_error!(&env, ContractError::BridgeAlreadyActive);
+            }
+        }
+        let now = env.ledger().timestamp();
+        let pending = PendingBridge {
+            config: BridgeConfig {
+                chain_id,
+                bridge_address: bridge_address.clone(),
+                is_active: true,
+            },
+            proposed_at: now,
         };
-        let key = DataKey::BridgeConfig(chain_id);
-        env.storage().persistent().set(&key, &config);
+        let key = DataKey::PendingBridge(chain_id);
+        env.storage().persistent().set(&key, &pending);
         env.storage()
             .persistent()
             .extend_ttl(&key, VAULT_TTL_THRESHOLD, VAULT_TTL_LEDGERS);
@@ -421,7 +456,68 @@ impl TtlVaultContract {
             .instance()
             .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
         env.events()
-            .publish((symbol_short!("br_reg"),), (chain_id, bridge_address));
+            .publish((BRIDGE_PROPOSED_TOPIC,), (chain_id, bridge_address, now));
+    }
+
+    /// Applies a bridge registration proposed with `propose_bridge` once the
+    /// timelock has elapsed (issue #1073). Admin-only.
+    ///
+    /// # Panics
+    /// * Panics if the caller is not the admin
+    /// * Panics if no proposal exists for `chain_id`
+    /// * Panics if the timelock has not yet elapsed
+    /// * Panics if an active bridge was registered for `chain_id` in the meantime
+    pub fn apply_bridge(env: Env, chain_id: u32) {
+        Self::require_admin(&env);
+        let key = DataKey::PendingBridge(chain_id);
+        let pending: PendingBridge = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| panic_with_error!(&env, ContractError::BridgeNotProposed));
+        if env.ledger().timestamp() < pending.proposed_at + BRIDGE_REGISTRATION_TIMELOCK {
+            panic_with_error!(&env, ContractError::BridgeTimeLocked);
+        }
+        if let Some(existing) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, BridgeConfig>(&DataKey::BridgeConfig(chain_id))
+        {
+            if existing.is_active {
+                panic_with_error!(&env, ContractError::BridgeAlreadyActive);
+            }
+        }
+        let config_key = DataKey::BridgeConfig(chain_id);
+        let bridge_address = pending.config.bridge_address.clone();
+        env.storage().persistent().set(&config_key, &pending.config);
+        env.storage()
+            .persistent()
+            .extend_ttl(&config_key, VAULT_TTL_THRESHOLD, VAULT_TTL_LEDGERS);
+        env.storage().persistent().remove(&key);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        env.events()
+            .publish((BRIDGE_APPLIED_TOPIC,), (chain_id, bridge_address));
+    }
+
+    /// Cancels a pending bridge registration proposal (issue #1073). Admin-only.
+    ///
+    /// # Panics
+    /// * Panics if the caller is not the admin
+    /// * Panics if no proposal exists for `chain_id`
+    pub fn cancel_bridge_proposal(env: Env, chain_id: u32) {
+        Self::require_admin(&env);
+        let key = DataKey::PendingBridge(chain_id);
+        if !env.storage().persistent().has(&key) {
+            panic_with_error!(&env, ContractError::BridgeNotProposed);
+        }
+        env.storage().persistent().remove(&key);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        env.events()
+            .publish((BRIDGE_PROPOSAL_CANCELLED_TOPIC,), chain_id);
     }
 
     /// Deactivates a bridge.
@@ -527,6 +623,7 @@ impl TtlVaultContract {
         env.storage()
             .instance()
             .set(&DataKey::UpgradeManifest, &manifest);
+        crate::state_events::emit_state_changed(&env, None, crate::state_events::admin_actor(&env), "upgrade_manifest");
     }
 
 
@@ -600,6 +697,7 @@ impl TtlVaultContract {
             new_storage_schema_hash,
             None,
         );
+        crate::state_events::emit_state_changed(&env, None, crate::state_events::admin_actor(&env), "upgrade_manifest");
     }
 
 
@@ -1115,15 +1213,22 @@ impl TtlVaultContract {
     /// Proposes a new admin with a 24-hour timelock (Issue #813).
     /// Only the current admin can call this. The proposed admin must call
     /// `accept_admin` after the timelock has elapsed.
+    ///
+    /// The proposal expires `ADMIN_TRANSFER_EXPIRY` seconds after it is made
+    /// (issue #1072). Proposing again replaces any earlier pending nominee.
     pub fn propose_new_admin(env: Env, new_admin: Address) {
         Self::require_admin(&env);
         let proposed_at = env.ledger().timestamp();
+        let expires_at = proposed_at + ADMIN_TRANSFER_EXPIRY;
         env.storage()
             .instance()
             .set(&DataKey::PendingAdmin, &new_admin);
         env.storage()
             .instance()
             .set(&DataKey::AdminTransferProposedAt, &proposed_at);
+        env.storage()
+            .instance()
+            .set(&DataKey::AdminTransferExpiresAt, &expires_at);
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
@@ -1150,13 +1255,24 @@ impl TtlVaultContract {
             .get(&DataKey::PendingAdmin)
             .unwrap_or_else(|| panic_with_error!(&env, ContractError::NoPendingAdmin));
         pending.require_auth();
+        // A missing proposal timestamp is an error, never a zero that would
+        // satisfy the timelock trivially (issue #1072).
         let proposed_at: u64 = env
             .storage()
             .instance()
             .get(&DataKey::AdminTransferProposedAt)
-            .unwrap_or(0);
-        if env.ledger().timestamp() < proposed_at + ADMIN_TRANSFER_TIMELOCK {
+            .unwrap_or_else(|| panic_with_error!(&env, ContractError::AdminTransferProposalMissing));
+        let expires_at: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::AdminTransferExpiresAt)
+            .unwrap_or_else(|| panic_with_error!(&env, ContractError::AdminTransferProposalMissing));
+        let now = env.ledger().timestamp();
+        if now < proposed_at + ADMIN_TRANSFER_TIMELOCK {
             panic_with_error!(&env, ContractError::AdminTransferTimeLocked);
+        }
+        if now >= expires_at {
+            panic_with_error!(&env, ContractError::AdminTransferExpired);
         }
         env.storage().instance().set(&DataKey::Admin, &pending);
         env.storage().instance().remove(&DataKey::PendingAdmin);
@@ -1165,8 +1281,37 @@ impl TtlVaultContract {
             .remove(&DataKey::AdminTransferProposedAt);
         env.storage()
             .instance()
+            .remove(&DataKey::AdminTransferExpiresAt);
+        env.storage()
+            .instance()
             .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
         env.events()
             .publish((ADMIN_TRANSFER_COMPLETED_TOPIC,), pending);
+    }
+
+    /// Cancels the pending admin transfer, if any (issue #1072). Admin-only.
+    ///
+    /// # Panics
+    /// * Panics if the caller is not the admin
+    /// * Panics if there is no pending admin transfer
+    pub fn cancel_admin_transfer(env: Env) {
+        Self::require_admin(&env);
+        let pending: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingAdmin)
+            .unwrap_or_else(|| panic_with_error!(&env, ContractError::NoPendingAdmin));
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        env.storage()
+            .instance()
+            .remove(&DataKey::AdminTransferProposedAt);
+        env.storage()
+            .instance()
+            .remove(&DataKey::AdminTransferExpiresAt);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        env.events()
+            .publish((ADMIN_TRANSFER_CANCELLED_TOPIC,), pending);
     }
 }

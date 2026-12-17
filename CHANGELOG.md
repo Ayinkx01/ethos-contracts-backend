@@ -7,7 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- Require vault owner authorisation for `create_vault_snapshot` (#1071).
+- Expire pending admin transfer proposals after 7 days and add
+  `cancel_admin_transfer`. A missing proposal timestamp is now an error
+  (`AdminTransferProposalMissing`) rather than a zero (#1072).
+- Replace `register_bridge` with `propose_bridge` / `apply_bridge` /
+  `cancel_bridge_proposal`: 24-hour timelock, allowlisted chain IDs, and
+  refusal to replace an active bridge (#1073).
+
 ### Added
+- Publish a standard `st_chg` state-change event from 26 entry points that
+  previously emitted nothing. Schema is documented in
+  `contracts/ttl_vault/README.md` (#1074).
 - Implement vault governance features (#615) (#670)
 - Add SLA Monitoring and Reporting (#600) (#662)
 - Automate contract upgrade testing (#661)

@@ -464,7 +464,16 @@ impl TtlVaultContract {
     /// (admin only, `1..=vault_compression::MAX_INACTIVITY_DAYS`).
     pub fn set_compression_inactivity_days(env: Env, days: u32) -> Result<(), ContractError> {
         Self::require_admin(&env);
-        vault_compression::set_inactivity_days(&env, days)
+        let result = vault_compression::set_inactivity_days(&env, days);
+        if result.is_ok() {
+            crate::state_events::emit_state_changed(
+                &env,
+                None,
+                crate::state_events::admin_actor(&env),
+                "compression_inactivity_days",
+            );
+        }
+        result
     }
 
     /// Returns the inactivity period (days) required before compression.

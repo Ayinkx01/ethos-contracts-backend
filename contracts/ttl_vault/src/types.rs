@@ -584,7 +584,47 @@ pub enum DataKey {
     MerkleLeafCount(u64),
     /// vault_id → current Merkle root (BytesN<32>)
     MerkleRoot(u64),
+
+    // ── Issue #1072: pending admin transfer expiry ────────────────────────────
+    /// Ledger timestamp after which the pending admin proposal is stale
+    AdminTransferExpiresAt,
+
+    // ── Issue #1073: timelocked bridge registration ────────────────────────────
+    /// chain_id → bridge registration proposal awaiting its timelock
+    PendingBridge(u32),
 }
+
+/// Chain IDs for which a bridge may be registered (issue #1073).
+///
+/// Registration is restricted to this allowlist so a bridge cannot be bound to
+/// an arbitrary or mistyped chain ID. Changing the list requires a contract
+/// upgrade, which is itself governed by the upgrade timelock.
+pub const SUPPORTED_BRIDGE_CHAIN_IDS: [u32; 5] = [
+    1,     // Ethereum mainnet
+    10,    // Optimism
+    137,   // Polygon PoS
+    8453,  // Base
+    42161, // Arbitrum One
+];
+
+/// A bridge registration proposal waiting out the timelock — issue #1073.
+#[contracttype]
+#[derive(Clone)]
+pub struct PendingBridge {
+    /// The bridge that will become active once applied.
+    pub config: BridgeConfig,
+    /// Ledger timestamp at which the proposal was made.
+    pub proposed_at: u64,
+}
+
+/// Emitted when an admin transfer proposal is cancelled — issue #1072.
+pub const ADMIN_TRANSFER_CANCELLED_TOPIC: Symbol = symbol_short!("adm_canc");
+/// Emitted when a bridge registration is proposed — issue #1073.
+pub const BRIDGE_PROPOSED_TOPIC: Symbol = symbol_short!("br_prop");
+/// Emitted when a bridge registration is applied — issue #1073.
+pub const BRIDGE_APPLIED_TOPIC: Symbol = symbol_short!("br_appl");
+/// Emitted when a bridge registration proposal is cancelled — issue #1073.
+pub const BRIDGE_PROPOSAL_CANCELLED_TOPIC: Symbol = symbol_short!("br_canc");
 
 /// Check-in history entry for TTL prediction - Issue #482
 #[contracttype]

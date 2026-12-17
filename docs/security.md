@@ -33,8 +33,16 @@ threshold or multi-party approval for these operations.
   funds under the current implementation; however, its upgrade authority can
   replace those protections.
 - `propose_admin` and `accept_admin` provide a two-step, time-locked admin
-  transfer. This does not delay or require additional approval for actions by
-  the current admin.
+  transfer. A pending proposal expires 7 days after it is made and must then be
+  re-issued, and the current admin can cancel it with `cancel_admin_transfer`.
+  This does not delay or require additional approval for actions by the current
+  admin.
+- Bridge registration is two-step and time-locked: `propose_bridge` stages a
+  bridge for a chain ID on the built-in allowlist, and `apply_bridge` activates
+  it only after the 24-hour timelock. An active bridge cannot be replaced until
+  it is deactivated with `deactivate_bridge`.
+- Only the vault owner can create state snapshots with `create_vault_snapshot`,
+  so a third party cannot evict the owner's snapshot history.
 - Use a multisig or governance-controlled address for the admin role and
   document who controls it operationally. The contract itself does not enforce
   this recommendation.

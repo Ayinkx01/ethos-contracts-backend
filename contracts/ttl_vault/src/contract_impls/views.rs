@@ -68,12 +68,26 @@ impl TtlVaultContract {
     }
 
     /// Captures the state of a vault at a specific point in time.
-    /// Anyone can call this function.
+    ///
+    /// Only the vault owner may create snapshots. Snapshot history is capped
+    /// at 1,000 entries per vault and the oldest entry is evicted when the cap
+    /// is exceeded, so letting arbitrary callers write snapshots would allow
+    /// them to evict the owner's history. Requiring owner authorisation closes
+    /// that path.
+    ///
+    /// # Arguments
+    /// * `env` - The Soroban environment
+    /// * `vault_id` - The unique identifier of the vault
     ///
     /// # Returns
     /// `Some(content_hash)` on success, `None` if the vault does not exist
+    ///
+    /// # Panics
+    /// * Panics if the vault owner has not authorised the call
     pub fn create_vault_snapshot(env: Env, vault_id: u64) -> Option<Bytes> {
         let vault = Self::try_load_vault(&env, vault_id)?;
+        vault.owner.require_auth();
+        let owner = vault.owner.clone();
         let timestamp = env.ledger().timestamp();
         let vault_bytes = vault.clone().to_xdr(&env);
         let content_hash: BytesN<32> = env.crypto().sha256(&vault_bytes).into();
@@ -111,6 +125,7 @@ impl TtlVaultContract {
             .persistent()
             .set(&DataKey::VaultSnapshotTimestamps(vault_id), &timestamps);
 
+        crate::state_events::emit_state_changed(&env, Some(vault_id), Some(owner), "vault_snapshot");
         Some(content_hash.into())
     }
 
@@ -467,6 +482,7 @@ impl TtlVaultContract {
             VAULT_TTL_THRESHOLD,
             VAULT_TTL_LEDGERS,
         );
+        crate::state_events::emit_state_changed(&env, Some(vault_id), Some(caller.clone()), "release_condition_veto");
         Ok(())
     }
 
@@ -483,6 +499,7 @@ impl TtlVaultContract {
         env.storage()
             .persistent()
             .remove(&DataKey::BeneficiaryReleaseConditionVeto(vault_id));
+        crate::state_events::emit_state_changed(&env, Some(vault_id), Some(caller.clone()), "release_condition_veto");
         Ok(())
     }
 
@@ -1888,6 +1905,7 @@ impl TtlVaultContract {
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        crate::state_events::emit_state_changed(&env, Some(vault_id), Some(caller.clone()), "release_conditions");
         Ok(())
     }
 
@@ -2574,10 +2592,12 @@ impl TtlVaultContract {
         _longitude_micro: i64,
         _country_code: String,
     ) -> Result<(), ContractError> {
+        let actor = caller.clone();
         Self::check_in(env.clone(), vault_id, caller, passkey_hash, 0)?;
         env.storage()
             .persistent()
             .remove(&DataKey::CheckInGeoLog(vault_id));
+        crate::state_events::emit_state_changed(&env, Some(vault_id), Some(actor), "geo_checkin_log");
         Ok(())
     }
 

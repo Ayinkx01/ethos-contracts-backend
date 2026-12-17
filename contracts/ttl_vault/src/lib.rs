@@ -14,8 +14,8 @@ use soroban_sdk::{
 
 pub mod aml;
 pub mod compliance;
-pub mod composition_rules;
 pub mod compliance_policy;
+pub mod composition_rules;
 // QUARANTINED: this test module calls contract APIs that are not yet
 // implemented in lib.rs (see git history). Re-enable once they exist.
 // #[cfg(test)]
@@ -33,6 +33,7 @@ pub mod donations;
 #[cfg(test)]
 mod donations_tests;
 pub mod history_archive;
+mod state_events;
 // QUARANTINED: this test module calls contract APIs that are not yet
 // implemented in lib.rs (see git history). Re-enable once they exist.
 // #[cfg(test)]
@@ -59,39 +60,44 @@ pub mod vault_compression;
 pub mod lending;
 #[cfg(test)]
 mod lending_tests;
+#[cfg(test)]
+mod security_hardening_tests;
+#[cfg(test)]
+mod state_event_tests;
+#[cfg(test)]
+mod test_event_support;
 pub mod vault_governance;
 #[cfg(test)]
 mod vault_governance_tests;
 pub mod vault_nft;
-#[cfg(test)]
-mod test_event_support;
 #[cfg(test)]
 mod vault_nft_tests;
 #[cfg(test)]
 use types::VaultSortField;
 use types::{
     ArchivedVaultInfo, AuditEntry, BackupCode, BeneficiaryCommitment, BeneficiaryEntry,
-    BeneficiaryPool, BeneficiaryRotationEntry, BeneficiaryStatus, BridgeConfig, HashedBackupCode,
+    BeneficiaryPool, BeneficiaryRotationEntry, BeneficiaryStatus, BridgeConfig,
     CheckInHistoryEntry, CheckInStreak, ConditionalAcceptanceEntry, DataKey, DisputeStatus,
-    GeoCheckInEntry, HibernationEntry, IntegrityReport, MetadataVersionEntry, MilestoneEntry,
-    MilestoneVestingSchedule, MultiSigConfig, MultiSigOperation, MultiSigProposal, OwnershipProof,
-    OwnershipTransferRequest, PasskeyAuditEntry, PasskeyDelegation, PasskeyEscrowRecord,
-    PasskeyHash, PasskeyUsageEntry, PauseRecord, PendingBeneficiaryUpdate, ProofOfLifeEntry,
-    ProposalStatus, ReleaseCondition, ReleaseEvent, ReleaseStatus, ReleaseVoteEntry,
-    StateTransitionEntry, TokenCollateral, TokenConversion, TokenHedge, TokenLending,
-    TokenRebalanceConfig, TokenStaking, TokenWeight, TtlBorrowRecord, UpgradeManifest,
-    UpgradeProposal, Vault, VaultStatusSummary, VestingBonusConfig, VestingCatchUpConfig,
-    VestingPenaltyConfig, VestingPendingClaim, VestingSchedule, WhitelistEntry,
-    WithdrawalAuditEntry, WithdrawalLimit, WithdrawalReversal, WithdrawalScheduleEntry,
-    WithdrawalTracker, YieldDistributionConfig, YieldDistributionMode,
-    ACCEPTANCE_DEADLINE_EXPIRED_TOPIC, ADD_PASSKEY_TOPIC,
+    GeoCheckInEntry, HashedBackupCode, HibernationEntry, IntegrityReport, MetadataVersionEntry,
+    MilestoneEntry, MilestoneVestingSchedule, MultiSigConfig, MultiSigOperation, MultiSigProposal,
+    OwnershipProof, OwnershipTransferRequest, PasskeyAuditEntry, PasskeyDelegation,
+    PasskeyEscrowRecord, PasskeyHash, PasskeyUsageEntry, PauseRecord, PendingBeneficiaryUpdate,
+    PendingBridge, ProofOfLifeEntry, ProposalStatus, ReleaseCondition, ReleaseEvent, ReleaseStatus,
+    ReleaseVoteEntry, StateTransitionEntry, TokenCollateral, TokenConversion, TokenHedge,
+    TokenLending, TokenRebalanceConfig, TokenStaking, TokenWeight, TtlBorrowRecord,
+    UpgradeManifest, UpgradeProposal, Vault, VaultStatusSummary, VestingBonusConfig,
+    VestingCatchUpConfig, VestingPenaltyConfig, VestingPendingClaim, VestingSchedule,
+    WhitelistEntry, WithdrawalAuditEntry, WithdrawalLimit, WithdrawalReversal,
+    WithdrawalScheduleEntry, WithdrawalTracker, YieldDistributionConfig, YieldDistributionMode,
+    ACCEPTANCE_DEADLINE_EXPIRED_TOPIC, ADD_PASSKEY_TOPIC, ADMIN_TRANSFER_CANCELLED_TOPIC,
     ADMIN_TRANSFER_COMPLETED_TOPIC, ADMIN_TRANSFER_PROPOSED_TOPIC, BACKUP_CODES_GENERATED_TOPIC,
     BACKUP_CODE_USED_TOPIC, BATCH_CHECKIN_TOPIC, BATCH_STATUS_TOPIC, BENEFICIARY_ACCEPTED_TOPIC,
     BENEFICIARY_CAP_TOPIC, BENEFICIARY_CONDITION_ACCEPTED_TOPIC, BENEFICIARY_DECLINED_TOPIC,
     BENEFICIARY_REBALANCED_TOPIC, BENEFICIARY_TIER_SET_TOPIC, BENEFICIARY_TRIGGER_SET_TOPIC,
-    BENEFICIARY_UPDATED_TOPIC, BENEFICIARY_WATERFALL_TOPIC, BEN_ROTATION_TOPIC, CANCEL_TOPIC,
-    CHECKIN_POW_TOPIC, CHECKIN_RATE_LIMITED_TOPIC, CHECK_IN_TOPIC,
-    CLAIM_VEST_TOPIC, CLIFF_REACHED_TOPIC, CONDITIONS_ACCEPTED_TOPIC, CONFLICT_EXPIRED_TOPIC,
+    BENEFICIARY_UPDATED_TOPIC, BENEFICIARY_WATERFALL_TOPIC, BEN_ROTATION_TOPIC,
+    BRIDGE_APPLIED_TOPIC, BRIDGE_PROPOSAL_CANCELLED_TOPIC, BRIDGE_PROPOSED_TOPIC, CANCEL_TOPIC,
+    CHECKIN_POW_TOPIC, CHECKIN_RATE_LIMITED_TOPIC, CHECK_IN_TOPIC, CLAIM_VEST_TOPIC,
+    CLIFF_REACHED_TOPIC, CONDITIONS_ACCEPTED_TOPIC, CONFLICT_EXPIRED_TOPIC,
     DELEGATE_BENEFICIARY_TOPIC, DELEGATE_CHECKIN_TOPIC, DEPOSIT_TOPIC, DISPUTE_FILED_TOPIC,
     DISPUTE_RESOLVED_TOPIC, DUPLICATE_VAULT_TOPIC, EXPIRY_WARNING_THRESHOLD,
     HIBERNATION_ENTERED_TOPIC, HIBERNATION_EXITED_TOPIC, INACTIVITY_PENALTY_TOPIC,
@@ -114,11 +120,11 @@ use types::{
     ROTATE_PASSKEY_TOPIC, SET_BENEFICIARIES_TOPIC, SET_BURN_PERCENTAGE_TOPIC, SET_DECAY_RATE_TOPIC,
     SET_MAX_INTERVAL_TOPIC, SET_MAX_TTL_TOPIC, SET_METADATA_TOPIC, SET_MIN_INTERVAL_TOPIC,
     SET_RECOVERY_TOPIC, SET_SPENDING_LIMIT_TOPIC, SET_VESTING_TOPIC, STATE_TRANSITION_TOPIC,
-    SYNC_TTL_TOPIC, TOKEN_COLLATERAL_TOPIC, TOKEN_COLLAT_RLSD_TOPIC, TOKEN_CONVERSION_TOPIC,
-    TOKEN_HEDGE_CLOSE_TOPIC, TOKEN_HEDGE_TOPIC, TOKEN_LENDING_TOPIC, TOKEN_LEND_REPAY_TOPIC,
-    TOKEN_REBALANCED_TOPIC, TOKEN_REBALANCE_TOPIC, TOKEN_STAKING_TOPIC, TOKEN_UNSTAKING_TOPIC,
-    TOKEN_WHITELIST_VALIDATED_TOPIC, TTL_ACCELERATE_TOPIC, TTL_BORROW_TOPIC, TTL_DECAY_TOPIC,
-    TTL_PREDICTED_TOPIC, TTL_REPAY_TOPIC, UNPAUSE_TOPIC, UPDATE_INTERVAL_TOPIC,
+    SUPPORTED_BRIDGE_CHAIN_IDS, SYNC_TTL_TOPIC, TOKEN_COLLATERAL_TOPIC, TOKEN_COLLAT_RLSD_TOPIC,
+    TOKEN_CONVERSION_TOPIC, TOKEN_HEDGE_CLOSE_TOPIC, TOKEN_HEDGE_TOPIC, TOKEN_LENDING_TOPIC,
+    TOKEN_LEND_REPAY_TOPIC, TOKEN_REBALANCED_TOPIC, TOKEN_REBALANCE_TOPIC, TOKEN_STAKING_TOPIC,
+    TOKEN_UNSTAKING_TOPIC, TOKEN_WHITELIST_VALIDATED_TOPIC, TTL_ACCELERATE_TOPIC, TTL_BORROW_TOPIC,
+    TTL_DECAY_TOPIC, TTL_PREDICTED_TOPIC, TTL_REPAY_TOPIC, UNPAUSE_TOPIC, UPDATE_INTERVAL_TOPIC,
     UPDATE_METADATA_TOPIC, VAULT_ARCHIVED_TOPIC, VAULT_CAP_TOPIC, VAULT_CLONED_OVERRIDE_TOPIC,
     VAULT_CLONED_TOPIC, VAULT_CREATED_TOPIC, VAULT_MERGED_TOPIC, VESTING_BONUS_CLAIMED_TOPIC,
     VESTING_BONUS_SET_TOPIC, VESTING_CANCELLED_TOPIC, VESTING_CATCHUP_CLAIMED_TOPIC,
@@ -367,6 +373,15 @@ const MAX_ACCELERATE_SECONDS: u64 = 2_592_000;
 
 /// Time-lock delay for admin transfers in seconds (24 hours) — Issue #813.
 const ADMIN_TRANSFER_TIMELOCK: u64 = 86_400;
+
+/// How long a pending admin transfer remains acceptable after it is proposed
+/// (7 days). After this window the proposal is stale and must be re-issued,
+/// so a nominee cannot accept control months after the owner intended it.
+pub const ADMIN_TRANSFER_EXPIRY: u64 = 604_800;
+
+/// Time-lock delay before a proposed bridge registration can be applied
+/// (24 hours) — same delay as protocol configuration changes (issue #1073).
+pub const BRIDGE_REGISTRATION_TIMELOCK: u64 = 86_400;
 
 /// Maximum number of bytes retained in a pause record's reason.
 pub const MAX_PAUSE_REASON_LEN: u32 = 256;
@@ -649,6 +664,14 @@ pub enum ContractError {
     RecoveryRequestExpired = 176,
     RecoveryAlreadyCompleted = 177,
     InvalidRecoveryState = 178,
+    // Issue #1072: admin transfer proposals must carry a timestamp and expire
+    AdminTransferProposalMissing = 179,
+    AdminTransferExpired = 180,
+    // Issue #1073: timelocked, allowlisted bridge registration
+    BridgeAlreadyActive = 181,
+    BridgeNotProposed = 182,
+    BridgeChainNotSupported = 183,
+    BridgeTimeLocked = 184,
 }
 
 #[contract]

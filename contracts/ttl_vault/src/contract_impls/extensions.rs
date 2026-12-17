@@ -20,6 +20,7 @@ impl TtlVaultContract {
             &DataKey::UpgradeFunctionSignaturesHash,
             &function_signatures_hash,
         );
+        crate::state_events::emit_state_changed(&env, None, crate::state_events::admin_actor(&env), "upgrade_manifest");
     }
 
     /// Returns the recorded public function-signature fingerprint, if set.
@@ -66,13 +67,14 @@ impl TtlVaultContract {
         new_storage_schema_hash: BytesN<32>,
     ) {
         Self::propose_upgrade_internal(
-            env,
+            env.clone(),
             new_wasm_hash,
             new_exported_fn_count,
             new_error_code_count,
             new_storage_schema_hash,
             None,
         );
+        crate::state_events::emit_state_changed(&env, None, crate::state_events::admin_actor(&env), "upgrade_proposal");
     }
 
     /// Admin-only. Validates and stages a signature-aware upgrade.
@@ -85,13 +87,14 @@ impl TtlVaultContract {
         new_function_signatures_hash: BytesN<32>,
     ) {
         Self::propose_upgrade_internal(
-            env,
+            env.clone(),
             new_wasm_hash,
             new_exported_fn_count,
             new_error_code_count,
             new_storage_schema_hash,
             Some(new_function_signatures_hash),
         );
+        crate::state_events::emit_state_changed(&env, None, crate::state_events::admin_actor(&env), "upgrade_proposal");
     }
 
     /// Admin-only. Stages a signature-aware upgrade for delayed execution.
@@ -104,13 +107,14 @@ impl TtlVaultContract {
         new_function_signatures_hash: BytesN<32>,
     ) {
         Self::propose_upgrade_internal(
-            env,
+            env.clone(),
             new_wasm_hash,
             new_exported_fn_count,
             new_error_code_count,
             new_storage_schema_hash,
             Some(new_function_signatures_hash),
         );
+        crate::state_events::emit_state_changed(&env, None, crate::state_events::admin_actor(&env), "upgrade_proposal");
     }
 
     /// Admin-only. Executes the pending manifest-validated upgrade after the
@@ -184,6 +188,7 @@ impl TtlVaultContract {
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        crate::state_events::emit_state_changed(&env, None, crate::state_events::admin_actor(&env), "upgrade_executed");
     }
 
     /// Converts a stored signatures fingerprint back into a 32-byte hash.

@@ -1723,6 +1723,7 @@ impl TtlVaultContract {
             return Err(ContractError::NotOwner);
         }
         composition_rules::set_slice_rules(&env, slice_id, rule_ids);
+        crate::state_events::emit_state_changed(&env, Some(vault_id), Some(caller.clone()), "slice_rules");
         Ok(())
     }
 
@@ -1846,6 +1847,7 @@ impl TtlVaultContract {
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        crate::state_events::emit_state_changed(&env, None, None, "credential_state");
     }
 
     /// Get the current lifecycle state of a credential.

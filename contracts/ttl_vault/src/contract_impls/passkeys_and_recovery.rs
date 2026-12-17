@@ -316,6 +316,7 @@ impl TtlVaultContract {
             &DataKey::LastPasskeyRotation(vault_id, passkey_hash),
             &env.ledger().timestamp(),
         );
+        crate::state_events::emit_state_changed(&env, Some(vault_id), None, "passkey_rotation");
         Ok(())
     }
 
@@ -723,6 +724,7 @@ impl TtlVaultContract {
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        crate::state_events::emit_state_changed(&env, Some(vault_id), Some(caller.clone()), "passkey_compromise");
         Ok(())
     }
 
