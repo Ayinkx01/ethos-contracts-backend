@@ -43,6 +43,10 @@ const BPS_DENOMINATOR: i128 = 10_000;
 pub const MAX_PREMIUM_RATE_BPS: u32 = 10_000;
 /// How long the admin has to decide a claim after it is filed (30 days).
 pub const CLAIM_DECISION_WINDOW_SECS: u64 = 30 * 86_400;
+/// Longest coverage term that can be bought, in seconds (2 years). Premium
+/// grows linearly with duration, so an unbounded term would be priced without
+/// regard to the risk it covers. Longer terms are rejected as InvalidDuration.
+pub const MAX_COVERAGE_DURATION: u64 = 2 * 365 * 86_400;
 
 /// Persistent entries are refreshed when they have fewer than this many ledgers
 /// left, and extended to `TTL_EXTEND_TO` ledgers.
@@ -190,7 +194,7 @@ impl InsurancePool {
         if coverage_amount <= 0 {
             return Err(InsuranceError::InvalidAmount);
         }
-        if duration_secs == 0 {
+        if !(1..=MAX_COVERAGE_DURATION).contains(&duration_secs) {
             return Err(InsuranceError::InvalidDuration);
         }
         Self::premium_for(&env, coverage_amount, duration_secs)
@@ -210,7 +214,7 @@ impl InsurancePool {
         if coverage_amount <= 0 {
             return Err(InsuranceError::InvalidAmount);
         }
-        if duration_secs == 0 {
+        if !(1..=MAX_COVERAGE_DURATION).contains(&duration_secs) {
             return Err(InsuranceError::InvalidDuration);
         }
         let now = env.ledger().timestamp();

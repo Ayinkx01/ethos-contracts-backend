@@ -672,3 +672,38 @@ fn evidence_length_is_capped_at_maximum() {
         .unwrap();
     assert_eq!(err, InsuranceError::EvidenceTooLong);
 }
+
+// ── coverage duration cap (#1105) ────────────────────────────────────────────
+
+#[test]
+fn coverage_duration_is_capped_at_maximum() {
+    let ctx = Ctx::new(RATE_BPS);
+    let client = ctx.client();
+
+    // The boundary itself is allowed.
+    assert_eq!(client.quote_premium(&1_000, &MAX_COVERAGE_DURATION), 100);
+    let owner = Address::generate(&ctx.env);
+    ctx.mint(&owner, 1_000);
+    client.purchase_coverage(&owner, &1, &1_000, &MAX_COVERAGE_DURATION);
+    assert_eq!(
+        client.get_coverage(&1).unwrap().expires_at,
+        START + MAX_COVERAGE_DURATION
+    );
+
+    // One second beyond it is rejected by both entry points.
+    let err = client
+        .try_quote_premium(&1_000, &(MAX_COVERAGE_DURATION + 1))
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, InsuranceError::InvalidDuration);
+
+    let other = Address::generate(&ctx.env);
+    ctx.mint(&other, 1_000);
+    let err = client
+        .try_purchase_coverage(&other, &2, &1_000, &(MAX_COVERAGE_DURATION + 1))
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, InsuranceError::InvalidDuration);
+    assert!(client.get_coverage(&2).is_none());
+    assert_eq!(ctx.token().balance(&other), 1_000);
+}
