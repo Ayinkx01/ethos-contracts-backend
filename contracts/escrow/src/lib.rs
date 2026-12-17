@@ -15,7 +15,7 @@
 //! |-----|-------------------|----------------------------------|------------------------------------|
 //! | 1   | `Expiry`          | `u64 BE` unix seconds            | `env.ledger().timestamp() <= t`    |
 //! | 2   | `MinTime`         | `u64 BE` unix seconds            | `env.ledger().timestamp() >= t`    |
-//! | 3   | `RequiredSigner`  | `Address` (XDR)                  | signer authorized the release      |
+//! | 3   | `RequiredSigner`  | `Address` (XDR)                  | address is listed as a signer AND authorized the release |
 //!
 //! An empty `conditions` blob is treated as "no conditions" and is always
 //! satisfied. Unknown versions or tags cause `escrow_sbt` to panic so malformed
@@ -31,6 +31,8 @@
 //!   nobody else can escrow an SBT they do not own. Unknown SBT ids are rejected.
 //! - `escrow_sbt` refuses to overwrite an existing escrow for the same id, so a
 //!   released escrow cannot be reset and released a second time.
+//! - Escrow entries have their TTL extended on every write and read, so a
+//!   long-running escrow is not archived while it is still active.
 
 use soroban_sdk::xdr::{FromXdr, ToXdr};
 use soroban_sdk::{contract, contractclient, contractimpl, contracttype, Address, Bytes, Env, Vec};
@@ -39,6 +41,15 @@ const CONDITIONS_VERSION: u8 = 1;
 const TAG_EXPIRY: u8 = 1;
 const TAG_MIN_TIME: u8 = 2;
 const TAG_REQUIRED_SIGNER: u8 = 3;
+
+/// Persistent entries whose remaining TTL drops below this many ledgers are
+/// extended on access (~5.8 days at 5 seconds per ledger).
+pub const ESCROW_TTL_THRESHOLD: u32 = 100_000;
+
+/// Number of ledgers an escrow entry stays live after each read or write
+/// (~180 days at 5 seconds per ledger). The network caps persistent TTLs, so
+/// an escrow that is never touched for longer than this can still expire.
+pub const ESCROW_TTL_LEDGERS: u32 = 3_110_400;
 
 /// Typed representation of a single escrow release condition.
 #[contracttype]
@@ -64,7 +75,7 @@ pub struct EscrowRecord {
 #[contracttype]
 #[derive(Clone)]
 enum DataKey {
-    /// Address of the SBT contract whose ownership is checked on escrow creation.
+    /// Address of the SBT contract that owns the escrowed credentials.
     SbtContract,
     /// Escrow record for a given SBT id.
     Escrow(u64),
@@ -138,8 +149,8 @@ pub fn parse_conditions(env: &Env, conditions: &Bytes) -> Vec<EscrowCondition> {
 /// Evaluate every condition on-chain. Panics with a descriptive message when
 /// any condition is not satisfied.
 ///
-/// A `RequiredSigner` condition is met only when the address appears in
-/// `signers` and that address authorizes the current invocation via
+/// A `RequiredSigner` condition is only met when the address is present in
+/// `signers` **and** that address authorizes the current invocation via
 /// `require_auth()`. Listing an address in `signers` alone is not enough.
 pub fn evaluate_conditions(env: &Env, conditions: &Bytes, signers: &Vec<Address>) {
     let parsed = parse_conditions(env, conditions);
@@ -168,12 +179,16 @@ pub fn evaluate_conditions(env: &Env, conditions: &Bytes, signers: &Vec<Address>
                 if !found {
                     panic!("escrow condition failed: missing required signer");
                 }
-                // Listing the address is not proof it approved. It must also
-                // authorize this invocation.
                 required.require_auth();
             }
         }
     }
+}
+
+fn extend_escrow_ttl(env: &Env, key: &DataKey) {
+    env.storage()
+        .persistent()
+        .extend_ttl(key, ESCROW_TTL_THRESHOLD, ESCROW_TTL_LEDGERS);
 }
 
 #[contract]
@@ -202,7 +217,6 @@ impl EscrowContract {
         // Validate the schema up front; panics on malformed conditions.
         let _ = parse_conditions(&env, &conditions);
 
-        // Only the SBT's current owner may escrow it. An unknown id is rejected.
         let sbt_contract: Address = env
             .storage()
             .instance()
@@ -215,8 +229,6 @@ impl EscrowContract {
         };
         owner.require_auth();
 
-        // Never replace an existing escrow. Overwriting would reset `released`
-        // and allow the same credentials to be released twice.
         let key = DataKey::Escrow(sbt_id);
         if env.storage().persistent().has(&key) {
             panic!("escrow already exists for sbt");
@@ -228,11 +240,17 @@ impl EscrowContract {
             released: false,
         };
         env.storage().persistent().set(&key, &record);
+        extend_escrow_ttl(&env, &key);
     }
 
     /// Return the escrow record for `sbt_id`, or `None` if there is none.
     pub fn get_escrow(env: Env, sbt_id: u64) -> Option<EscrowRecord> {
-        env.storage().persistent().get(&DataKey::Escrow(sbt_id))
+        let key = DataKey::Escrow(sbt_id);
+        let record = env.storage().persistent().get(&key);
+        if record.is_some() {
+            extend_escrow_ttl(&env, &key);
+        }
+        record
     }
 
     /// Release credentials for `sbt_id`. Every stored condition is evaluated
@@ -244,6 +262,7 @@ impl EscrowContract {
             .persistent()
             .get(&key)
             .expect("escrow not found");
+        extend_escrow_ttl(&env, &key);
 
         if record.released {
             panic!("escrow already released");
@@ -254,12 +273,14 @@ impl EscrowContract {
 
         record.released = true;
         env.storage().persistent().set(&key, &record);
+        extend_escrow_ttl(&env, &key);
     }
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
+    use soroban_sdk::testutils::storage::Persistent as _;
     use soroban_sdk::testutils::{Address as _, Ledger, MockAuth, MockAuthInvoke};
     use soroban_sdk::IntoVal;
 
@@ -560,6 +581,44 @@ mod test {
         let admin = Address::generate(&f.env);
         let other_sbt = Address::generate(&f.env);
         assert!(client.try_initialize(&admin, &other_sbt).is_err());
+    }
+
+    /// Remaining TTL, in ledgers, of the escrow entry for `sbt_id`.
+    fn escrow_ttl(f: &Fixture, sbt_id: u64) -> u32 {
+        f.env.as_contract(&f.escrow_id, || {
+            f.env
+                .storage()
+                .persistent()
+                .get_ttl(&DataKey::Escrow(sbt_id))
+        })
+    }
+
+    /// #1086: escrow writes and reads extend the entry's TTL to the configured
+    /// lifetime, so an escrow outlives the initial persistent TTL.
+    #[test]
+    fn escrow_ttl_extended_on_write_read_and_release() {
+        let f = setup();
+        let client = EscrowContractClient::new(&f.env, &f.escrow_id);
+        let conditions = encode(&f.env, &[EscrowCondition::MinTime(200)]);
+        client.escrow_sbt(&SBT_ID, &f.agent, &conditions);
+        assert!(escrow_ttl(&f, SBT_ID) >= ESCROW_TTL_LEDGERS);
+
+        // Let the TTL run down below the extension threshold without touching
+        // the entry.
+        let idle = ESCROW_TTL_LEDGERS - ESCROW_TTL_THRESHOLD / 2;
+        f.env.ledger().with_mut(|li| li.sequence_number += idle);
+        assert!(escrow_ttl(&f, SBT_ID) < ESCROW_TTL_THRESHOLD);
+
+        // A read restores the full lifetime.
+        assert!(client.get_escrow(&SBT_ID).is_some());
+        assert!(escrow_ttl(&f, SBT_ID) >= ESCROW_TTL_LEDGERS);
+
+        // Release (a write) also keeps the full lifetime.
+        f.env.ledger().with_mut(|li| li.sequence_number += idle);
+        f.env.ledger().set_timestamp(250);
+        let signers: Vec<Address> = Vec::new(&f.env);
+        client.atomic_release_credentials(&SBT_ID, &signers);
+        assert!(escrow_ttl(&f, SBT_ID) >= ESCROW_TTL_LEDGERS);
     }
 
     #[test]

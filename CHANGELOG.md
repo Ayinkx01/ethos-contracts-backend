@@ -229,6 +229,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 - Verify and enforce playground/production storage isolation
+- Escrow: require the required-signer address to authorize release (#1083)
+- Escrow: reject `escrow_sbt` for an id that already has an escrow (#1084)
+- Escrow: verify SBT existence and owner authorization on escrow creation (#1085)
+- Escrow: extend persistent TTL on escrow writes and reads (#1086)
 
 ## [1.0.0] - 2026-06-30
 ### Added
