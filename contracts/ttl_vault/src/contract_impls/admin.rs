@@ -1169,4 +1169,20 @@ impl TtlVaultContract {
         env.events()
             .publish((ADMIN_TRANSFER_COMPLETED_TOPIC,), pending);
     }
+
+    /// Sets the minimum cooldown (seconds) between consecutive check-ins.
+    ///
+    /// Admin-only. Prevents owners from spamming check-ins to waste storage.
+    /// Set to 0 to disable rate limiting entirely.
+    pub fn set_min_checkin_cooldown(env: Env, cooldown_seconds: u64) {
+        Self::require_admin(&env);
+        env.storage()
+            .instance()
+            .set(&DataKey::MinCheckInCooldown, &cooldown_seconds);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        env.events()
+            .publish((CHECKIN_RATE_LIMITED_TOPIC,), cooldown_seconds);
+    }
 }

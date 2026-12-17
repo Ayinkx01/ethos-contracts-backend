@@ -2665,4 +2665,168 @@ impl TtlVaultContract {
 
         Ok(ttl)
     }
+
+    /// Create a beneficiary auction - Issue #527
+    /// Allow beneficiaries to bid for larger allocations.
+    pub fn create_beneficiary_auction(
+        env: Env,
+        vault_id: u64,
+        caller: Address,
+        start_time: u64,
+        end_time: u64,
+        total_allocation_bps: u32,
+        minimum_bid: i128,
+    ) -> Result<(), ContractError> {
+        caller.require_auth();
+        let vault = Self::load_vault(&env, vault_id);
+        if caller != vault.owner {
+            return Err(ContractError::NotOwner);
+        }
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::BeneficiaryAuction(vault_id))
+        {
+            return Err(ContractError::AuctionAlreadyExists);
+        }
+
+        let auction_id = env
+            .storage()
+            .persistent()
+            .get::<_, u64>(&DataKey::BeneficiaryAuctionCount)
+            .unwrap_or(0)
+            + 1;
+
+        let auction = BeneficiaryAuction {
+            auction_id,
+            vault_id,
+            start_time,
+            end_time,
+            total_allocation_bps,
+            minimum_bid,
+            bids: vec![&env],
+            finalized: false,
+            winner: None,
+        };
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::BeneficiaryAuction(vault_id), &auction);
+        env.storage()
+            .persistent()
+            .set(&DataKey::BeneficiaryAuctionCount, &auction_id);
+        env.storage().persistent().extend_ttl(
+            &DataKey::BeneficiaryAuction(vault_id),
+            VAULT_TTL_THRESHOLD,
+            VAULT_TTL_LEDGERS,
+        );
+
+        env.events().publish(
+            (AUCTION_CREATED_TOPIC, vault_id),
+            (auction_id, start_time, end_time),
+        );
+        Ok(())
+    }
+
+    /// Place a bid in a beneficiary auction - Issue #527
+    pub fn place_auction_bid(
+        env: Env,
+        vault_id: u64,
+        bidder: Address,
+        bid_amount: i128,
+        desired_allocation_bps: u32,
+    ) -> Result<(), ContractError> {
+        bidder.require_auth();
+
+        let mut auction = env
+            .storage()
+            .persistent()
+            .get::<_, BeneficiaryAuction>(&DataKey::BeneficiaryAuction(vault_id))
+            .ok_or(ContractError::AuctionNotFound)?;
+
+        let now = env.ledger().timestamp() as u64;
+        if now < auction.start_time || now >= auction.end_time {
+            return Err(ContractError::AuctionEnded);
+        }
+
+        if bid_amount < auction.minimum_bid {
+            return Err(ContractError::InvalidAmount);
+        }
+
+        let bid = BeneficiaryAuctionBid {
+            auction_id: auction.auction_id,
+            bidder: bidder.clone(),
+            bid_amount,
+            desired_allocation_bps,
+            bid_timestamp: now,
+            accepted: false,
+        };
+
+        auction.bids.push_back(bid);
+        env.storage()
+            .persistent()
+            .set(&DataKey::BeneficiaryAuction(vault_id), &auction);
+        env.storage().persistent().extend_ttl(
+            &DataKey::BeneficiaryAuction(vault_id),
+            VAULT_TTL_THRESHOLD,
+            VAULT_TTL_LEDGERS,
+        );
+
+        env.events()
+            .publish((AUCTION_BID_TOPIC, vault_id), (bidder, bid_amount));
+        Ok(())
+    }
+
+    /// Finalize a beneficiary auction - Issue #527
+    pub fn finalize_beneficiary_auction(env: Env, vault_id: u64) -> Result<(), ContractError> {
+        let mut auction = env
+            .storage()
+            .persistent()
+            .get::<_, BeneficiaryAuction>(&DataKey::BeneficiaryAuction(vault_id))
+            .ok_or(ContractError::AuctionNotFound)?;
+
+        let now = env.ledger().timestamp() as u64;
+        if now < auction.end_time {
+            return Err(ContractError::AuctionNotEnded);
+        }
+
+        if auction.bids.is_empty() {
+            auction.finalized = true;
+            env.storage()
+                .persistent()
+                .set(&DataKey::BeneficiaryAuction(vault_id), &auction);
+            return Ok(());
+        }
+
+        // Find highest bidder
+        let winner_idx = auction
+            .bids
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, bid)| bid.bid_amount)
+            .map(|(idx, _)| idx)
+            .ok_or(ContractError::AuctionNotFound)?;
+
+        let winner = auction
+            .bids
+            .get(winner_idx.try_into().unwrap())
+            .unwrap()
+            .bidder
+            .clone();
+        auction.winner = Some(winner.clone());
+        auction.finalized = true;
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::BeneficiaryAuction(vault_id), &auction);
+        env.storage().persistent().extend_ttl(
+            &DataKey::BeneficiaryAuction(vault_id),
+            VAULT_TTL_THRESHOLD,
+            VAULT_TTL_LEDGERS,
+        );
+
+        env.events()
+            .publish((AUCTION_FINALIZED_TOPIC, vault_id), winner);
+        Ok(())
+    }
 }

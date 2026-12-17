@@ -524,4 +524,51 @@ impl TtlVaultContract {
     pub fn get_incremental_snapshot_count(env: Env, vault_id: u64) -> u32 {
         incremental_snapshots::get_snapshot_count(&env, vault_id)
     }
+
+    /// Captures the state of a vault at a specific point in time.
+    /// Anyone can call this function.
+    ///
+    /// # Returns
+    /// `Some(content_hash)` on success, `None` if the vault does not exist
+    pub fn create_vault_snapshot(env: Env, vault_id: u64) -> Option<Bytes> {
+        let vault = Self::try_load_vault(&env, vault_id)?;
+        let timestamp = env.ledger().timestamp();
+        let vault_bytes = vault.clone().to_xdr(&env);
+        let content_hash: BytesN<32> = env.crypto().sha256(&vault_bytes).into();
+
+        let snapshot = VaultSnapshot {
+            vault,
+            timestamp,
+            content_hash: content_hash.clone(),
+        };
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::VaultSnapshot(vault_id, timestamp), &snapshot);
+
+        // Update the list of snapshot timestamps for this vault
+        let mut timestamps: Vec<u64> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::VaultSnapshotTimestamps(vault_id))
+            .unwrap_or_else(|| Vec::new(&env));
+
+        timestamps.push_back(timestamp);
+
+        // Limit snapshots to the last 1000 per vault
+        if timestamps.len() > 1000 {
+            if let Some(oldest_timestamp) = timestamps.first() {
+                env.storage()
+                    .persistent()
+                    .remove(&DataKey::VaultSnapshot(vault_id, oldest_timestamp));
+                timestamps.remove(0);
+            }
+        }
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::VaultSnapshotTimestamps(vault_id), &timestamps);
+
+        Some(content_hash.into())
+    }
 }

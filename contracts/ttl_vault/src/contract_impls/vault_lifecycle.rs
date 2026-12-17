@@ -754,4 +754,819 @@ impl TtlVaultContract {
             .publish((WITHDRAW_TOPIC, vault_id), (amount, vault.balance));
         Ok(())
     }
+
+    /// Updates the check-in interval for a vault.
+    ///
+    /// The new interval must be within the configured min/max bounds.
+    ///
+    /// # Arguments
+    /// * `env` - The Soroban environment
+    /// * `vault_id` - The unique identifier of the vault
+    /// * `new_interval` - New interval in seconds (must be > 0)
+    ///
+    /// # Returns
+    /// `Ok(())` on success, `Err` on failure
+    ///
+    /// # Errors
+    /// * `ContractError::Paused` - If the contract is paused
+    /// * `ContractError::InvalidInterval` - If new_interval is 0
+    /// * `ContractError::NotOwner` - If caller is not the vault owner
+    /// * `ContractError::AlreadyReleased` - If vault is not in Locked status
+    /// * `ContractError::IntervalTooLow` - If new_interval is below minimum
+    /// * `ContractError::IntervalTooHigh` - If new_interval exceeds maximum
+    pub fn update_check_in_interval(
+        env: Env,
+        vault_id: u64,
+        new_interval: u64,
+    ) -> Result<(), ContractError> {
+        if Self::load_paused(&env) {
+            return Err(ContractError::Paused);
+        }
+        if new_interval == 0 {
+            return Err(ContractError::InvalidInterval);
+        }
+        Self::assert_interval_in_bounds(&env, new_interval);
+        let mut vault = Self::load_vault(&env, vault_id);
+        vault.owner.require_auth();
+        if vault.status != ReleaseStatus::Locked {
+            return Err(ContractError::AlreadyReleased);
+        }
+        let old_interval = vault.check_in_interval;
+        vault.check_in_interval = new_interval;
+        vault.last_check_in = env.ledger().timestamp();
+        Self::save_vault(&env, vault_id, &vault);
+        // Explicitly re-extend the vault's persistent TTL using the new (potentially
+        // longer) interval so storage outlives the updated check-in deadline.
+        let new_ttl = vault_ttl_ledgers(new_interval);
+        env.storage().persistent().extend_ttl(
+            &DataKey::Vault(vault_id),
+            VAULT_TTL_THRESHOLD,
+            new_ttl,
+        );
+        Self::log_audit_entry(&env, vault_id, "update_check_in_interval", &vault.owner, "");
+        Self::append_activity_log(&env, vault_id, "update_check_in_interval", &vault.owner, "");
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        env.events().publish(
+            (UPDATE_INTERVAL_TOPIC, vault_id),
+            (old_interval, new_interval),
+        );
+        Ok(())
+    }
+
+    /// Cancels a vault and refunds the balance to the owner.
+    ///
+    /// This permanently marks the vault as Cancelled and transfers any
+    /// remaining balance back to the owner.
+    ///
+    /// # Arguments
+    /// * `env` - The Soroban environment
+    /// * `vault_id` - The unique identifier of the vault
+    /// * `caller` - The address of the caller (must be the vault owner)
+    ///
+    /// # Returns
+    /// `Ok(())` on success, `Err` on failure
+    ///
+    /// # Errors
+    /// * `ContractError::Paused` - If the contract is paused
+    /// * `ContractError::NotOwner` - If caller is not the vault owner
+    /// * `ContractError::AlreadyReleased` - If vault is not in Locked status
+    pub fn cancel_vault(env: Env, vault_id: u64, caller: Address) -> Result<(), ContractError> {
+        if Self::load_paused(&env) {
+            return Err(ContractError::Paused);
+        }
+        caller.require_auth();
+        let vault = Self::load_vault(&env, vault_id);
+        if caller != vault.owner {
+            return Err(ContractError::NotOwner);
+        }
+        if vault.status == ReleaseStatus::EmergencyFrozen {
+            return Err(ContractError::VaultFrozen);
+        }
+        if vault.status != ReleaseStatus::Locked {
+            return Err(ContractError::AlreadyReleased);
+        }
+        // If multi-sig is configured, require proposal instead
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::MultiSigConfig(vault_id))
+        {
+            return Err(ContractError::MultiSigRequired);
+        }
+        let refund_amount = vault.balance;
+        if refund_amount > 0 {
+            let token_client = token::Client::new(&env, &vault.token_address);
+            token_client.transfer(
+                &env.current_contract_address(),
+                &vault.owner,
+                &refund_amount,
+            );
+        }
+        let mut v = vault.clone();
+        v.balance = 0;
+        v.status = ReleaseStatus::Cancelled;
+        Self::save_vault(&env, vault_id, &v);
+        Self::remove_owner_vault_id(&env, &v.owner, vault_id, v.check_in_interval);
+        Self::remove_beneficiary_vault_id(&env, &v.beneficiary, vault_id, v.check_in_interval);
+        // Remove duplicate key so the same parameters can be reused
+        let dup_key =
+            DataKey::VaultDuplicate(v.owner.clone(), v.beneficiary.clone(), v.check_in_interval);
+        env.storage().persistent().remove(&dup_key);
+        Self::record_state_transition(
+            &env,
+            vault_id,
+            ReleaseStatus::Locked,
+            ReleaseStatus::Cancelled,
+            &caller,
+        );
+        Self::log_audit_entry(&env, vault_id, "cancel_vault", &caller, "");
+        Self::append_activity_log(&env, vault_id, "cancel_vault", &caller, "");
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        env.events()
+            .publish((CANCEL_TOPIC, vault_id), (v.owner, refund_amount));
+        Ok(())
+    }
+
+    /// Initiates a vault ownership transfer to a new address.
+    ///
+    /// This is step 1 of a 2-step ownership transfer with a 24-hour time-lock.
+    /// The new owner must call `accept_ownership_transfer` after the time-lock
+    /// expires to complete the transfer. The request expires after 7 days if
+    /// not accepted.
+    ///
+    /// Only one pending transfer can exist per vault at a time. Calling this
+    /// again replaces any existing pending request.
+    ///
+    /// # Arguments
+    /// * `env` - The Soroban environment
+    /// * `vault_id` - The unique identifier of the vault
+    /// * `caller` - The current owner (must authorize)
+    /// * `new_owner` - The proposed new owner address
+    ///
+    /// # Returns
+    /// `Ok(unlocks_at)` — the timestamp when the new owner may accept
+    ///
+    /// # Errors
+    /// * `ContractError::Paused` - If the contract is paused
+    /// * `ContractError::NotOwner` - If caller is not the vault owner
+    /// * `ContractError::AlreadyReleased` - If vault is not in Locked status
+    /// * `ContractError::InvalidBeneficiary` - If new_owner equals the vault beneficiary
+    pub fn initiate_ownership_transfer(
+        env: Env,
+        vault_id: u64,
+        caller: Address,
+        new_owner: Address,
+    ) -> Result<u64, ContractError> {
+        if Self::load_paused(&env) {
+            return Err(ContractError::Paused);
+        }
+        caller.require_auth();
+        let vault = Self::load_vault(&env, vault_id);
+        if caller != vault.owner {
+            return Err(ContractError::NotOwner);
+        }
+        if vault.status != ReleaseStatus::Locked {
+            return Err(ContractError::AlreadyReleased);
+        }
+        if new_owner == vault.beneficiary {
+            return Err(ContractError::InvalidBeneficiary);
+        }
+        if new_owner == vault.owner {
+            return Err(ContractError::AlreadyOwner);
+        }
+
+        let now = env.ledger().timestamp();
+        let unlocks_at = now + OWNERSHIP_TRANSFER_TIMELOCK;
+        let expires_at = now + OWNERSHIP_TRANSFER_EXPIRY;
+
+        let request = OwnershipTransferRequest {
+            new_owner: new_owner.clone(),
+            initiated_at: now,
+            unlocks_at,
+            expires_at,
+        };
+        let key = DataKey::PendingOwnership(vault_id);
+        env.storage().persistent().set(&key, &request);
+        env.storage().persistent().extend_ttl(
+            &key,
+            VAULT_TTL_THRESHOLD,
+            vault_ttl_ledgers(vault.check_in_interval),
+        );
+
+        Self::log_audit_entry(&env, vault_id, "initiate_ownership_transfer", &caller, "");
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        env.events().publish(
+            (OWNERSHIP_INITIATED_TOPIC, vault_id),
+            (caller, new_owner, unlocks_at),
+        );
+        Ok(unlocks_at)
+    }
+
+    /// Accepts a pending ownership transfer (step 2).
+    ///
+    /// The new owner calls this after the 24-hour time-lock has passed.
+    /// On success, vault ownership is transferred immediately.
+    ///
+    /// # Arguments
+    /// * `env` - The Soroban environment
+    /// * `vault_id` - The unique identifier of the vault
+    /// * `new_owner` - The new owner accepting the transfer (must authorize)
+    ///
+    /// # Returns
+    /// `Ok(())` on success
+    ///
+    /// # Errors
+    /// * `ContractError::Paused` - If the contract is paused
+    /// * `ContractError::NoPendingOwnershipTransfer` - If no pending request exists
+    /// * `ContractError::NotOwner` - If caller is not the designated new owner
+    /// * `ContractError::OwnershipTransferTimeLocked` - If the time-lock has not yet elapsed
+    /// * `ContractError::OwnershipTransferExpired` - If the request has expired
+    /// * `ContractError::AlreadyReleased` - If vault is not in Locked status
+    pub fn accept_ownership_transfer(
+        env: Env,
+        vault_id: u64,
+        new_owner: Address,
+    ) -> Result<(), ContractError> {
+        if Self::load_paused(&env) {
+            return Err(ContractError::Paused);
+        }
+        new_owner.require_auth();
+
+        let key = DataKey::PendingOwnership(vault_id);
+        let request = env
+            .storage()
+            .persistent()
+            .get::<DataKey, OwnershipTransferRequest>(&key)
+            .ok_or(ContractError::NoPendingOwnershipTransfer)?;
+
+        if new_owner != request.new_owner {
+            return Err(ContractError::NotOwner);
+        }
+
+        let now = env.ledger().timestamp();
+        if now < request.unlocks_at {
+            return Err(ContractError::OwnershipTransferTimeLocked);
+        }
+        if now > request.expires_at {
+            return Err(ContractError::OwnershipTransferExpired);
+        }
+
+        let mut vault = Self::load_vault(&env, vault_id);
+        if vault.status != ReleaseStatus::Locked {
+            return Err(ContractError::AlreadyReleased);
+        }
+
+        let old_owner = vault.owner.clone();
+        if old_owner != new_owner {
+            Self::remove_owner_vault_id(&env, &old_owner, vault_id, vault.check_in_interval);
+            Self::add_owner_vault_id(&env, &new_owner, vault_id, vault.check_in_interval);
+        }
+        vault.owner = new_owner.clone();
+        Self::save_vault(&env, vault_id, &vault);
+
+        // Clear the pending request
+        env.storage().persistent().remove(&key);
+
+        Self::log_audit_entry(&env, vault_id, "accept_ownership_transfer", &new_owner, "");
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        env.events().publish(
+            (OWNERSHIP_ACCEPTED_TOPIC, vault_id),
+            (old_owner.clone(), new_owner.clone()),
+        );
+        // Backwards-compatible event for consumers watching OWNERSHIP_TOPIC
+        env.events()
+            .publish((OWNERSHIP_TOPIC, vault_id), (old_owner, new_owner));
+        Ok(())
+    }
+
+    /// Cancels a pending ownership transfer.
+    ///
+    /// Only the current vault owner can cancel. This removes the pending request
+    /// and the proposed new owner can no longer accept.
+    ///
+    /// # Arguments
+    /// * `env` - The Soroban environment
+    /// * `vault_id` - The unique identifier of the vault
+    /// * `caller` - The current owner (must authorize)
+    ///
+    /// # Returns
+    /// `Ok(())` on success
+    ///
+    /// # Errors
+    /// * `ContractError::NotOwner` - If caller is not the vault owner
+    /// * `ContractError::NoPendingOwnershipTransfer` - If no pending request exists
+    pub fn cancel_ownership_transfer(
+        env: Env,
+        vault_id: u64,
+        caller: Address,
+    ) -> Result<(), ContractError> {
+        caller.require_auth();
+        let vault = Self::load_vault(&env, vault_id);
+
+        let key = DataKey::PendingOwnership(vault_id);
+        if !env.storage().persistent().has(&key) {
+            return Err(ContractError::NoPendingOwnershipTransfer);
+        }
+        let request = env
+            .storage()
+            .persistent()
+            .get::<DataKey, OwnershipTransferRequest>(&key)
+            .ok_or(ContractError::NoPendingOwnershipTransfer)?;
+
+        let reason = if caller == vault.owner {
+            String::from_str(&env, "cancelled")
+        } else if caller == request.new_owner {
+            String::from_str(&env, "declined")
+        } else {
+            return Err(ContractError::NotOwner);
+        };
+
+        let cancelled_new_owner = request.new_owner.clone();
+        env.storage().persistent().remove(&key);
+
+        Self::log_audit_entry(&env, vault_id, "cancel_ownership_transfer", &caller, "");
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        env.events().publish(
+            (OWNERSHIP_CANCELLED_TOPIC, vault_id),
+            (caller, cancelled_new_owner, reason),
+        );
+        Ok(())
+    }
+
+    /// Expires a stale ownership transfer request after the 7-day expiry window.
+    ///
+    /// Callable by anyone once the request has passed its `expires_at` timestamp.
+    /// Emits `OWNERSHIP_TRANSFER_EXPIRED_TOPIC` and removes the pending request.
+    pub fn expire_ownership_transfer(env: Env, vault_id: u64) -> Result<(), ContractError> {
+        let key = DataKey::PendingOwnership(vault_id);
+        let request = env
+            .storage()
+            .persistent()
+            .get::<DataKey, OwnershipTransferRequest>(&key)
+            .ok_or(ContractError::NoPendingOwnershipTransfer)?;
+
+        if env.ledger().timestamp() <= request.expires_at {
+            return Err(ContractError::NotExpired);
+        }
+
+        env.storage().persistent().remove(&key);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        env.events().publish(
+            (OWNERSHIP_TRANSFER_EXPIRED_TOPIC, vault_id),
+            (request.new_owner,),
+        );
+        Ok(())
+    }
+
+    /// Sets custom metadata for a vault (max 2KB).
+    ///
+    /// # Arguments
+    /// * `env` - The Soroban environment
+    /// * `vault_id` - The unique identifier of the vault
+    /// * `caller` - The address of the caller (must be the vault owner)
+    /// * `metadata` - Custom metadata as bytes (max 2KB)
+    ///
+    /// # Returns
+    /// `Ok(())` on success, `Err` on failure
+    ///
+    /// # Errors
+    /// * `ContractError::NotOwner` - If caller is not the vault owner
+    /// * `ContractError::AlreadyReleased` - If vault is not in Locked status
+    /// * `ContractError::InvalidAmount` - If metadata exceeds 2KB
+    pub fn set_vault_metadata(
+        env: Env,
+        vault_id: u64,
+        caller: Address,
+        metadata: Bytes,
+    ) -> Result<(), ContractError> {
+        caller.require_auth();
+        if metadata.len() > MAX_CUSTOM_METADATA_LEN {
+            return Err(ContractError::InvalidAmount);
+        }
+        Self::require_utf8_metadata_bytes(&env, &metadata)?;
+        let mut vault = Self::load_vault(&env, vault_id);
+        if caller != vault.owner {
+            return Err(ContractError::NotOwner);
+        }
+        if vault.status != ReleaseStatus::Locked {
+            return Err(ContractError::AlreadyReleased);
+        }
+        // Append to custom metadata history (limit to last 100 entries)
+        let key = DataKey::CustomMetadataHistory(vault_id);
+        let mut history: Vec<CustomMetadataEntry> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(&env));
+
+        let now = env.ledger().timestamp();
+        history.push_back(CustomMetadataEntry {
+            metadata: metadata.clone(),
+            timestamp: now,
+        });
+
+        // Trim to last 100 entries if necessary
+        if history.len() > 100 {
+            let total = history.len();
+            let start = total - 100;
+            let mut trimmed: Vec<CustomMetadataEntry> = Vec::new(&env);
+            for i in start..total {
+                trimmed.push_back(history.get(i).unwrap());
+            }
+            let ttl = vault_ttl_ledgers(vault.check_in_interval);
+            env.storage().persistent().set(&key, &trimmed);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, VAULT_TTL_THRESHOLD, ttl);
+        } else {
+            let ttl = vault_ttl_ledgers(vault.check_in_interval);
+            env.storage().persistent().set(&key, &history);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, VAULT_TTL_THRESHOLD, ttl);
+        }
+
+        vault.custom_metadata = metadata.clone();
+        Self::save_vault(&env, vault_id, &vault);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        env.events()
+            .publish((SET_METADATA_TOPIC, vault_id), metadata);
+        Ok(())
+    }
+
+    /// Pauses a vault, preventing all operations until resumed.
+    ///
+    /// # Arguments
+    /// * `env` - The Soroban environment
+    /// * `vault_id` - The unique identifier of the vault
+    /// * `caller` - The address of the caller (must be the vault owner)
+    ///
+    /// # Returns
+    /// `Ok(())` on success, `Err` on failure
+    ///
+    /// # Errors
+    /// * `ContractError::NotOwner` - If caller is not the vault owner
+    /// * `ContractError::AlreadyReleased` - If vault is not in Locked status
+    pub fn pause_vault(env: Env, vault_id: u64, caller: Address) -> Result<(), ContractError> {
+        caller.require_auth();
+        let mut vault = Self::load_vault(&env, vault_id);
+        if caller != vault.owner {
+            return Err(ContractError::NotOwner);
+        }
+        if vault.status != ReleaseStatus::Locked {
+            return Err(ContractError::AlreadyReleased);
+        }
+        vault.is_paused = true;
+        Self::save_vault(&env, vault_id, &vault);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        env.events().publish((PAUSE_VAULT_TOPIC, vault_id), true);
+        Ok(())
+    }
+
+    /// Resumes a paused vault, allowing operations to resume.
+    ///
+    /// # Arguments
+    /// * `env` - The Soroban environment
+    /// * `vault_id` - The unique identifier of the vault
+    /// * `caller` - The address of the caller (must be the vault owner)
+    ///
+    /// # Returns
+    /// `Ok(())` on success, `Err` on failure
+    ///
+    /// # Errors
+    /// * `ContractError::NotOwner` - If caller is not the vault owner
+    /// * `ContractError::AlreadyReleased` - If vault is not in Locked status
+    pub fn resume_vault(env: Env, vault_id: u64, caller: Address) -> Result<(), ContractError> {
+        caller.require_auth();
+        let mut vault = Self::load_vault(&env, vault_id);
+        if caller != vault.owner {
+            return Err(ContractError::NotOwner);
+        }
+        if vault.status != ReleaseStatus::Locked {
+            return Err(ContractError::AlreadyReleased);
+        }
+        vault.is_paused = false;
+        Self::save_vault(&env, vault_id, &vault);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        env.events().publish((RESUME_VAULT_TOPIC, vault_id), false);
+        Ok(())
+    }
+
+    /// Creates a new vault from inherited funds (beneficiary-only).
+    ///
+    /// The beneficiary of a released vault can create a new vault with the inherited funds,
+    /// establishing an inheritance chain for multi-generational wealth transfer.
+    ///
+    /// # Arguments
+    /// * `env` - The Soroban environment
+    /// * `parent_vault_id` - The ID of the parent vault (must be released)
+    /// * `caller` - The address of the caller (must be the beneficiary of parent vault)
+    /// * `new_beneficiary` - The beneficiary for the new vault
+    /// * `check_in_interval` - Check-in interval for the new vault
+    /// * `token_address` - Optional token address for the new vault
+    ///
+    /// # Returns
+    /// The ID of the newly created vault
+    ///
+    /// # Errors
+    /// * `ContractError::NotOwner` - If caller is not the beneficiary of parent vault
+    /// * `ContractError::NotExpired` - If parent vault is not released
+    /// * `ContractError::InvalidInterval` - If check_in_interval is invalid
+    pub fn create_vault_from_inheritance(
+        env: Env,
+        parent_vault_id: u64,
+        caller: Address,
+        new_beneficiary: Address,
+        check_in_interval: u64,
+        token_address: Option<Address>,
+    ) -> u64 {
+        caller.require_auth();
+        Self::require_initialized(&env);
+
+        let parent_vault = Self::load_vault(&env, parent_vault_id);
+        if caller != parent_vault.beneficiary {
+            panic_with_error!(&env, ContractError::NotOwner);
+        }
+        if parent_vault.status != ReleaseStatus::Released {
+            panic_with_error!(&env, ContractError::NotExpired);
+        }
+        if check_in_interval == 0 {
+            panic_with_error!(&env, ContractError::InvalidInterval);
+        }
+        Self::assert_interval_in_bounds(&env, check_in_interval);
+        if caller == new_beneficiary {
+            panic_with_error!(&env, ContractError::InvalidBeneficiary);
+        }
+
+        let vault_token = match token_address {
+            Some(addr) => {
+                Self::assert_token_whitelisted(&env, &addr);
+                addr
+            }
+            None => Self::load_token(&env),
+        };
+
+        let vault_id = Self::vault_count(env.clone()) + 1;
+        let timestamp = env.ledger().timestamp();
+        let metadata = String::from_str(&env, "");
+        let new_vault = Vault {
+            owner: caller.clone(),
+            beneficiary: new_beneficiary.clone(),
+            balance: 0,
+            check_in_interval,
+            last_check_in: timestamp,
+            created_at: timestamp,
+            status: ReleaseStatus::Locked,
+            beneficiaries: Vec::new(&env),
+            metadata,
+            token_address: vault_token,
+            custom_metadata: Bytes::new(&env),
+            is_paused: false,
+            release_condition: ReleaseCondition::TTLExpiry,
+            parent_vault_id: Some(parent_vault_id),
+            passkey_hash: None,
+            max_deposit_amount: None,
+            withdrawal_approval_threshold: None,
+            spending_limit: None,
+            burn_percentage: 0,
+            inactivity_penalty_bps: None,
+            penalty_recipient: None,
+        };
+
+        Self::save_vault(&env, vault_id, &new_vault);
+        Self::add_owner_vault_id(&env, &caller, vault_id, check_in_interval);
+        Self::add_beneficiary_vault_id(&env, &new_beneficiary, vault_id, check_in_interval);
+
+        let key = DataKey::VaultCount;
+        env.storage().persistent().set(&key, &vault_id);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, VAULT_TTL_THRESHOLD, VAULT_TTL_LEDGERS);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+
+        env.events().publish(
+            (INHERITANCE_TOPIC,),
+            (
+                parent_vault_id,
+                vault_id,
+                caller,
+                new_beneficiary,
+                check_in_interval,
+            ),
+        );
+        vault_id
+    }
+
+    /// Restores an archived vault's persistent storage entry by re-extending its TTL.
+    ///
+    /// Soroban archives persistent entries when their TTL expires. The vault owner
+    /// or contract admin can restore the entry directly; `trigger_release` also
+    /// attempts restoration internally.
+    ///
+    /// # Arguments
+    /// * `env` - The Soroban environment
+    /// * `vault_id` - The unique identifier of the vault to restore
+    /// * `caller` - Must be the vault owner or contract admin
+    ///
+    /// # Panics
+    /// Panics if the caller is not the vault owner or admin, or the vault does
+    /// not exist (was never created or has been permanently deleted).
+    pub fn restore_vault(env: Env, vault_id: u64, caller: Address) {
+        caller.require_auth();
+        let admin = Self::load_admin(&env);
+        // Extending TTL on an archived entry restores it. If the entry no longer
+        // exists at all, load_vault will panic with VaultNotFound. Re-saving also
+        // re-materializes a compressed vault (Issue #558) and extends its TTL.
+        let vault = Self::load_vault(&env, vault_id);
+        if caller != vault.owner && caller != admin {
+            panic_with_error!(&env, ContractError::NotOwner);
+        }
+        Self::save_vault(&env, vault_id, &vault);
+        // Clear any stale archived-info snapshot now that the vault is live again.
+        env.storage()
+            .persistent()
+            .remove(&DataKey::ArchivedVault(vault_id));
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        env.events()
+            .publish((RESTORE_VAULT_TOPIC, vault_id), vault_id);
+    }
+
+    /// Internal helper: if an archived-info snapshot exists for the vault, restore
+    /// the vault entry's TTL so `load_vault` can succeed in `trigger_release`.
+    fn try_restore_archived_vault(env: &Env, vault_id: u64) {
+        // Only attempt restoration if a snapshot is present (vault may be archived).
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::ArchivedVault(vault_id))
+        {
+            let key = DataKey::Vault(vault_id);
+            if let Some(vault) = env.storage().persistent().get::<DataKey, Vault>(&key) {
+                let ttl = vault_ttl_ledgers(vault.check_in_interval);
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&key, VAULT_TTL_THRESHOLD, ttl);
+                env.storage()
+                    .persistent()
+                    .remove(&DataKey::ArchivedVault(vault_id));
+                env.events()
+                    .publish((RESTORE_VAULT_TOPIC, vault_id), vault_id);
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    fn extend_vault_ttl(env: &Env, vault_id: u64, check_in_interval: u64) {
+        let key = DataKey::Vault(vault_id);
+        let ttl = vault_ttl_ledgers(check_in_interval);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, VAULT_TTL_THRESHOLD, ttl);
+    }
+
+    /// Transfers vault ownership immediately (single-step, backwards-compatible).
+    pub fn transfer_ownership(
+        env: Env,
+        vault_id: u64,
+        caller: Address,
+        new_owner: Address,
+    ) -> Result<(), ContractError> {
+        if Self::load_paused(&env) {
+            return Err(ContractError::Paused);
+        }
+        caller.require_auth();
+        let mut vault = Self::load_vault(&env, vault_id);
+        if caller != vault.owner {
+            return Err(ContractError::NotOwner);
+        }
+        if vault.status != ReleaseStatus::Locked {
+            return Err(ContractError::AlreadyReleased);
+        }
+        if new_owner == vault.beneficiary {
+            return Err(ContractError::InvalidBeneficiary);
+        }
+        let old_owner = vault.owner.clone();
+        if old_owner != new_owner {
+            Self::remove_owner_vault_id(&env, &old_owner, vault_id, vault.check_in_interval);
+            Self::add_owner_vault_id(&env, &new_owner, vault_id, vault.check_in_interval);
+        }
+        vault.owner = new_owner.clone();
+        Self::save_vault(&env, vault_id, &vault);
+        Self::log_audit_entry(&env, vault_id, "transfer_ownership", &caller, "");
+        Self::append_activity_log(&env, vault_id, "transfer_ownership", &caller, "");
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        env.events()
+            .publish((OWNERSHIP_TOPIC, vault_id), (old_owner, new_owner));
+        Ok(())
+    }
+
+    /// Allows the vault owner to accelerate TTL decay, making the vault expire sooner.
+    ///
+    /// Reduces `last_check_in` by `accelerate_by_seconds`, moving the expiry deadline
+    /// forward. Capped at `MAX_ACCELERATE_SECONDS` (30 days) per call. Cannot push
+    /// the deadline to the current time or past (must leave ≥ 1 second remaining).
+    ///
+    /// # Arguments
+    /// * `vault_id`              - The vault to accelerate
+    /// * `caller`                - Must be the vault owner
+    /// * `accelerate_by_seconds` - Seconds to shorten the remaining TTL by
+    ///
+    /// # Errors
+    /// * `Paused`                    - contract is paused
+    /// * `NotOwner`                  - caller is not vault owner
+    /// * `AlreadyReleased`           - vault is not Locked
+    /// * `InvalidAmount`             - accelerate_by_seconds is 0 or exceeds cap
+    /// * `InsufficientTtlToAccelerate` - would push expiry to now or past
+    pub fn accelerate_ttl_decay(
+        env: Env,
+        vault_id: u64,
+        caller: Address,
+        accelerate_by_seconds: u64,
+    ) -> Result<(), ContractError> {
+        if Self::load_paused(&env) {
+            return Err(ContractError::Paused);
+        }
+        caller.require_auth();
+        if accelerate_by_seconds == 0 || accelerate_by_seconds > MAX_ACCELERATE_SECONDS {
+            return Err(ContractError::InvalidAmount);
+        }
+        let mut vault = Self::load_vault(&env, vault_id);
+        if caller != vault.owner {
+            return Err(ContractError::NotOwner);
+        }
+        if vault.status != ReleaseStatus::Locked {
+            return Err(ContractError::AlreadyReleased);
+        }
+        let now = env.ledger().timestamp();
+        let current_deadline = vault.last_check_in + vault.check_in_interval;
+        let remaining = current_deadline.saturating_sub(now);
+        // Must leave at least 1 second of TTL remaining
+        if remaining <= accelerate_by_seconds {
+            return Err(ContractError::InsufficientTtlToAccelerate);
+        }
+        vault.last_check_in = vault.last_check_in.saturating_sub(accelerate_by_seconds);
+        Self::save_vault(&env, vault_id, &vault);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        env.events().publish(
+            (TTL_ACCELERATE_TOPIC, vault_id),
+            (accelerate_by_seconds, remaining - accelerate_by_seconds),
+        );
+        Ok(())
+    }
+
+    /// Legacy API for check-ins that previously accepted geographic metadata.
+    ///
+    /// Delegates to `check_in` for vault validation. Geographic arguments are
+    /// retained for compatibility but ignored because on-chain storage and
+    /// events are public.
+    ///
+    /// # Arguments
+    /// * `vault_id`        - The vault to check in
+    /// * `caller`          - Must be the vault owner
+    /// * `passkey_hash`    - Passkey used for this check-in
+    /// * Geographic arguments are ignored and are not stored or emitted.
+    ///
+    /// # Errors
+    /// Same as `check_in`.
+    pub fn check_in_with_geo(
+        env: Env,
+        vault_id: u64,
+        caller: Address,
+        passkey_hash: BytesN<32>,
+        _latitude_micro: i64,
+        _longitude_micro: i64,
+        _country_code: String,
+    ) -> Result<(), ContractError> {
+        Self::check_in(env.clone(), vault_id, caller, passkey_hash, 0)?;
+        env.storage()
+            .persistent()
+            .remove(&DataKey::CheckInGeoLog(vault_id));
+        Ok(())
+    }
 }

@@ -1746,4 +1746,120 @@ impl TtlVaultContract {
             .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
         Ok(total_claimable)
     }
+
+    /// Set a beneficiary-specific vesting schedule - Issue #525
+    /// Different beneficiaries can have different vesting timelines.
+    pub fn set_beneficiary_vesting(
+        env: Env,
+        vault_id: u64,
+        caller: Address,
+        beneficiary: Address,
+        start_time: u64,
+        interval: u64,
+        num_installments: u32,
+        cliff_period: u64,
+    ) -> Result<(), ContractError> {
+        caller.require_auth();
+        let vault = Self::load_vault(&env, vault_id);
+        if caller != vault.owner {
+            return Err(ContractError::NotOwner);
+        }
+        if interval == 0 || num_installments == 0 {
+            return Err(ContractError::InvalidAmount);
+        }
+        let schedule = BeneficiaryVestingSchedule {
+            beneficiary: beneficiary.clone(),
+            vault_id,
+            start_time,
+            interval,
+            num_installments,
+            claimed_installments: 0,
+            total_amount: vault.balance,
+            cliff_period,
+        };
+        env.storage().persistent().set(
+            &DataKey::BeneficiaryVestingSchedule(vault_id, beneficiary.clone()),
+            &schedule,
+        );
+        env.storage().persistent().extend_ttl(
+            &DataKey::BeneficiaryVestingSchedule(vault_id, beneficiary.clone()),
+            VAULT_TTL_THRESHOLD,
+            VAULT_TTL_LEDGERS,
+        );
+        env.events().publish(
+            (SET_BENEFICIARY_VESTING_TOPIC, vault_id),
+            (beneficiary, start_time, interval, num_installments),
+        );
+        Ok(())
+    }
+
+    /// Claim available vesting installments for a specific beneficiary - Issue #525
+    pub fn claim_beneficiary_vesting(
+        env: Env,
+        vault_id: u64,
+        beneficiary: Address,
+    ) -> Result<i128, ContractError> {
+        let mut vault = Self::load_vault(&env, vault_id);
+        if vault.status != ReleaseStatus::Released {
+            return Err(ContractError::AlreadyReleased);
+        }
+        let mut schedule = env
+            .storage()
+            .persistent()
+            .get::<_, BeneficiaryVestingSchedule>(&DataKey::BeneficiaryVestingSchedule(
+                vault_id,
+                beneficiary.clone(),
+            ))
+            .ok_or(ContractError::VestingNotFound)?;
+
+        let now = env.ledger().timestamp() as u64;
+        if now < schedule.start_time + schedule.cliff_period {
+            return Err(ContractError::CliffNotReached);
+        }
+
+        let elapsed = now.saturating_sub(schedule.start_time);
+        let available_installments =
+            ((elapsed / schedule.interval) + 1).min(schedule.num_installments as u64) as u32;
+
+        if available_installments <= schedule.claimed_installments {
+            return Err(ContractError::NothingToClaimYet);
+        }
+
+        let per_installment = schedule.total_amount / (schedule.num_installments as i128);
+        let new_claims = available_installments - schedule.claimed_installments;
+        let mut amount = per_installment * (new_claims as i128);
+
+        if available_installments == schedule.num_installments {
+            amount = vault.balance;
+        }
+
+        if amount <= 0 || amount > vault.balance {
+            return Err(ContractError::InvalidAmount);
+        }
+
+        vault.balance -= amount;
+        schedule.claimed_installments = available_installments;
+
+        // Checks-Effects-Interactions: mutate state before the external token transfer.
+        Self::save_vault(&env, vault_id, &vault);
+        env.storage().persistent().set(
+            &DataKey::BeneficiaryVestingSchedule(vault_id, beneficiary.clone()),
+            &schedule,
+        );
+        env.storage().persistent().extend_ttl(
+            &DataKey::BeneficiaryVestingSchedule(vault_id, beneficiary.clone()),
+            VAULT_TTL_THRESHOLD,
+            VAULT_TTL_LEDGERS,
+        );
+
+        let token_client = token::Client::new(&env, &vault.token_address);
+        crate::aml::require_compliant(&env, &beneficiary);
+        token_client.transfer(&env.current_contract_address(), &beneficiary, &amount);
+
+        env.events().publish(
+            (CLAIM_BENEFICIARY_VESTING_TOPIC, vault_id),
+            (beneficiary, amount),
+        );
+        Ok(amount)
+    }
 }

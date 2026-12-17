@@ -456,4 +456,485 @@ impl TtlVaultContract {
         let vault = Self::load_vault(&env, vault_id);
         vault.metadata
     }
+
+    pub fn accept_beneficiary_role(
+        env: Env,
+        vault_id: u64,
+        caller: Address,
+    ) -> Result<(), ContractError> {
+        caller.require_auth();
+        let vault = Self::load_vault(&env, vault_id);
+        if caller != vault.beneficiary {
+            return Err(ContractError::NotOwner);
+        }
+        env.storage().persistent().set(
+            &DataKey::BeneficiaryStatus(vault_id),
+            &BeneficiaryStatus::Accepted,
+        );
+        env.storage().persistent().extend_ttl(
+            &DataKey::BeneficiaryStatus(vault_id),
+            VAULT_TTL_THRESHOLD,
+            VAULT_TTL_LEDGERS,
+        );
+        env.events()
+            .publish((BENEFICIARY_ACCEPTED_TOPIC, vault_id), caller);
+        Ok(())
+    }
+
+    /// Declines the beneficiary role for a vault - Issue #397
+    ///
+    /// # Arguments
+    /// * `env` - The Soroban environment
+    /// * `vault_id` - The vault ID
+    /// * `caller` - The beneficiary address (must authorize)
+    ///
+    /// # Returns
+    /// `Ok(())` on success, `Err` on failure
+    pub fn decline_beneficiary_role(
+        env: Env,
+        vault_id: u64,
+        caller: Address,
+    ) -> Result<(), ContractError> {
+        caller.require_auth();
+        let vault = Self::load_vault(&env, vault_id);
+        let is_primary = caller == vault.beneficiary;
+        let is_listed = vault.beneficiaries.iter().any(|e| e.address == caller);
+        if !is_primary && !is_listed {
+            return Err(ContractError::NotBeneficiary);
+        }
+        // Per-beneficiary status for waterfall/rebalancing logic
+        let ben_key = DataKey::BeneficiaryStatusEntry(vault_id, caller.clone());
+        env.storage()
+            .persistent()
+            .set(&ben_key, &BeneficiaryStatus::Declined);
+        env.storage()
+            .persistent()
+            .extend_ttl(&ben_key, VAULT_TTL_THRESHOLD, VAULT_TTL_LEDGERS);
+        // Vault-level status for single-beneficiary vaults
+        if is_primary && vault.beneficiaries.is_empty() {
+            env.storage().persistent().set(
+                &DataKey::BeneficiaryStatus(vault_id),
+                &BeneficiaryStatus::Declined,
+            );
+            env.storage().persistent().extend_ttl(
+                &DataKey::BeneficiaryStatus(vault_id),
+                VAULT_TTL_THRESHOLD,
+                VAULT_TTL_LEDGERS,
+            );
+        }
+        // Issue #542: handle vesting forfeiture if configured
+        if let Some(mut forfeit_cfg) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, VestingForfeitureConfig>(&DataKey::VestingForfeiture(vault_id))
+        {
+            if !forfeit_cfg.forfeited {
+                if let Some(schedule) = env
+                    .storage()
+                    .persistent()
+                    .get::<DataKey, VestingSchedule>(&DataKey::VestingSchedule(vault_id, 0))
+                {
+                    let total_vested = schedule.total_amount;
+                    let per_inst = total_vested / schedule.num_installments as i128;
+                    let claimed_amount = per_inst * schedule.claimed_installments as i128;
+                    let unvested = total_vested - claimed_amount;
+
+                    if unvested > 0 {
+                        let token_client = token::Client::new(&env, &vault.token_address);
+                        crate::aml::require_compliant(&env, &forfeit_cfg.forfeiture_recipient);
+                        token_client.transfer(
+                            &env.current_contract_address(),
+                            &forfeit_cfg.forfeiture_recipient,
+                            &unvested,
+                        );
+                        let mut mut_vault = vault.clone();
+                        mut_vault.balance -= unvested;
+                        forfeit_cfg.forfeited = true;
+                        env.storage()
+                            .persistent()
+                            .set(&DataKey::VestingForfeiture(vault_id), &forfeit_cfg);
+                        Self::save_vault(&env, vault_id, &mut_vault);
+                        env.events()
+                            .publish((VESTING_FORFEITURE_TOPIC, vault_id), unvested);
+                    }
+                }
+            }
+        }
+
+        env.events()
+            .publish((BENEFICIARY_DECLINED_TOPIC, vault_id), caller);
+        Ok(())
+    }
+
+    pub fn set_beneficiary_release_triggers(
+        env: Env,
+        vault_id: u64,
+        caller: Address,
+        beneficiary: Address,
+        triggers: Vec<ReleaseTrigger>,
+    ) -> Result<(), ContractError> {
+        caller.require_auth();
+        let vault = Self::load_vault(&env, vault_id);
+        if caller != vault.owner {
+            return Err(ContractError::NotOwner);
+        }
+        if vault.status != ReleaseStatus::Locked {
+            return Err(ContractError::AlreadyReleased);
+        }
+        if !vault
+            .beneficiaries
+            .iter()
+            .any(|entry| entry.address == beneficiary)
+        {
+            return Err(ContractError::InvalidBeneficiary);
+        }
+        if triggers.is_empty() {
+            return Err(ContractError::InvalidAmount);
+        }
+
+        let mappings: Vec<(Address, Vec<ReleaseTrigger>)> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::BeneficiaryReleaseTriggers(vault_id))
+            .unwrap_or(Vec::new(&env));
+        let mut updated: Vec<(Address, Vec<ReleaseTrigger>)> = Vec::new(&env);
+        for mapping in mappings.iter() {
+            if mapping.0 != beneficiary {
+                updated.push_back(mapping.clone());
+            }
+        }
+        updated.push_back((beneficiary.clone(), triggers.clone()));
+        env.storage()
+            .persistent()
+            .set(&DataKey::BeneficiaryReleaseTriggers(vault_id), &updated);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        env.events().publish(
+            (BENEFICIARY_TRIGGER_SET_TOPIC, vault_id),
+            BeneficiaryTriggerSetEvent {
+                vault_id,
+                beneficiary,
+                triggers,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn set_beneficiary_tier_threshold(
+        env: Env,
+        vault_id: u64,
+        caller: Address,
+        beneficiary: Address,
+        tier_threshold: i128,
+    ) -> Result<(), ContractError> {
+        caller.require_auth();
+        let vault = Self::load_vault(&env, vault_id);
+        if caller != vault.owner {
+            return Err(ContractError::NotOwner);
+        }
+        if vault.status != ReleaseStatus::Locked {
+            return Err(ContractError::AlreadyReleased);
+        }
+        if !vault
+            .beneficiaries
+            .iter()
+            .any(|entry| entry.address == beneficiary)
+        {
+            return Err(ContractError::InvalidBeneficiary);
+        }
+        if tier_threshold < 0 {
+            return Err(ContractError::InvalidAmount);
+        }
+
+        env.storage().persistent().set(
+            &DataKey::BeneficiaryTierThreshold(vault_id, beneficiary.clone()),
+            &tier_threshold,
+        );
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        env.events().publish(
+            (BENEFICIARY_TIER_SET_TOPIC, vault_id),
+            BeneficiaryTierSetEvent {
+                vault_id,
+                beneficiary,
+                tier_threshold,
+            },
+        );
+        Ok(())
+    }
+
+    /// Updates the primary beneficiary of a vault.
+    ///
+    /// This function allows the vault owner to change the beneficiary who will
+    /// receive the funds when the vault expires. The vault must still be in
+    /// Locked status (not yet released).
+    ///
+    /// # Arguments
+    /// * `env` - The Soroban environment
+    /// * `vault_id` - The unique identifier of the vault
+    /// * `caller` - The address of the caller (must be the vault owner)
+    /// * `new_beneficiary` - The new beneficiary address
+    ///
+    /// # Returns
+    /// `Ok(())` on success, `Err` on failure
+    ///
+    /// Initiates a beneficiary update. Requires a timelock before completion.
+    /// Only the vault owner can call this.
+    pub fn update_beneficiary(
+        env: Env,
+        vault_id: u64,
+        caller: Address,
+        new_beneficiary: Address,
+    ) -> Result<(), ContractError> {
+        caller.require_auth();
+        let vault = Self::load_vault(&env, vault_id);
+        if caller != vault.owner {
+            return Err(ContractError::NotOwner);
+        }
+        if vault.status == ReleaseStatus::EmergencyFrozen {
+            return Err(ContractError::VaultFrozen);
+        }
+        if vault.status != ReleaseStatus::Locked {
+            return Err(ContractError::AlreadyReleased);
+        }
+
+        if vault.owner == new_beneficiary {
+            return Err(ContractError::InvalidBeneficiary);
+        }
+        Self::assert_not_zero_address(&env, &new_beneficiary);
+        if !aml::check_compliance(&env, &new_beneficiary) {
+            return Err(ContractError::AmlFlaggedAddress);
+        }
+
+        let now = env.ledger().timestamp();
+        // Timelock: 24 hours
+        let timelock: u64 = 86_400;
+
+        let pending = PendingBeneficiaryUpdate {
+            new_beneficiary: new_beneficiary.clone(),
+            initiated_at: now,
+            unlocks_at: now + timelock,
+        };
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::PendingBeneficiaryUpdate(vault_id), &pending);
+
+        env.storage().persistent().extend_ttl(
+            &DataKey::PendingBeneficiaryUpdate(vault_id),
+            VAULT_TTL_THRESHOLD,
+            vault_ttl_ledgers(vault.check_in_interval),
+        );
+
+        env.events().publish(
+            (symbol_short!("ben_init"), vault_id),
+            (new_beneficiary, now + timelock),
+        );
+
+        Ok(())
+    }
+
+    /// Completes a previously initiated beneficiary update after the timelock.
+    /// Only the vault owner can call this.
+    pub fn apply_beneficiary_update(
+        env: Env,
+        vault_id: u64,
+        caller: Address,
+    ) -> Result<(), ContractError> {
+        caller.require_auth();
+        let mut vault = Self::load_vault(&env, vault_id);
+        if caller != vault.owner {
+            return Err(ContractError::NotOwner);
+        }
+
+        let pending = env
+            .storage()
+            .persistent()
+            .get::<DataKey, PendingBeneficiaryUpdate>(&DataKey::PendingBeneficiaryUpdate(vault_id))
+            .ok_or(ContractError::NoPendingAdmin)?; // Or a more appropriate error
+
+        let now = env.ledger().timestamp();
+        if now < pending.unlocks_at {
+            return Err(ContractError::OwnershipTransferTimeLocked);
+        }
+
+        let old_beneficiary = vault.beneficiary.clone();
+        let new_beneficiary = pending.new_beneficiary.clone();
+
+        // Enforce beneficiary capacity only when the beneficiary actually changes
+        if old_beneficiary != new_beneficiary {
+            Self::assert_beneficiary_capacity(&env, &new_beneficiary);
+        }
+
+        vault.beneficiary = new_beneficiary.clone();
+        Self::save_vault(&env, vault_id, &vault);
+
+        if old_beneficiary != new_beneficiary {
+            Self::remove_beneficiary_vault_id(
+                &env,
+                &old_beneficiary,
+                vault_id,
+                vault.check_in_interval,
+            );
+            Self::add_beneficiary_vault_id(
+                &env,
+                &new_beneficiary,
+                vault_id,
+                vault.check_in_interval,
+            );
+        }
+
+        env.storage()
+            .persistent()
+            .remove(&DataKey::PendingBeneficiaryUpdate(vault_id));
+
+        Self::append_activity_log(&env, vault_id, "apply_beneficiary_update", &caller, "");
+        env.events().publish(
+            (BENEFICIARY_UPDATED_TOPIC, vault_id),
+            (old_beneficiary, new_beneficiary),
+        );
+        Ok(())
+    }
+
+    /// Commits to an anonymous beneficiary using a hash commitment.
+    ///
+    /// The owner stores `sha256(beneficiary_address_bytes)` instead of the
+    /// plaintext address. The actual beneficiary remains hidden until
+    /// `reveal_beneficiary` is called at release time.
+    ///
+    /// A vault may have at most one active commitment. Call again to replace.
+    ///
+    /// # Arguments
+    /// * `vault_id`   - The vault to attach the commitment to
+    /// * `caller`     - Must be the vault owner (requires auth)
+    /// * `commitment` - SHA-256 hash of the beneficiary address bytes
+    ///
+    /// # Errors
+    /// * `NotOwner`              - caller is not the vault owner
+    /// * `AlreadyReleased`       - vault is not Locked
+    /// * `CommitmentAlreadySet`  - a commitment already exists (must reveal first)
+    pub fn commit_beneficiary(
+        env: Env,
+        vault_id: u64,
+        caller: Address,
+        commitment: BytesN<32>,
+    ) -> Result<(), ContractError> {
+        caller.require_auth();
+        let vault = Self::load_vault(&env, vault_id);
+        if caller != vault.owner {
+            return Err(ContractError::NotOwner);
+        }
+        if vault.status != ReleaseStatus::Locked {
+            return Err(ContractError::AlreadyReleased);
+        }
+        let key = DataKey::BeneficiaryCommitment(vault_id);
+        if env.storage().persistent().has(&key) {
+            return Err(ContractError::CommitmentAlreadySet);
+        }
+        let entry = BeneficiaryCommitment {
+            commitment: commitment.clone(),
+            committed_at: env.ledger().timestamp(),
+        };
+        let ttl = vault_ttl_ledgers(vault.check_in_interval);
+        env.storage().persistent().set(&key, &entry);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, VAULT_TTL_THRESHOLD, ttl);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        env.events()
+            .publish((BEN_COMMITTED_TOPIC, vault_id), commitment);
+        Ok(())
+    }
+
+    /// Reveals the anonymous beneficiary and releases vault funds.
+    ///
+    /// Anyone may call this once the vault has expired. The `proof` bytes must
+    /// be the raw address bytes of the beneficiary such that
+    /// `sha256(proof) == stored_commitment`. On success the revealed address
+    /// receives the vault balance and the vault is marked Released.
+    ///
+    /// # Arguments
+    /// * `vault_id` - The vault to release
+    /// * `proof`    - Raw bytes whose SHA-256 equals the stored commitment
+    /// * `claim`    - The `Address` being claimed (must match `sha256(proof)`)
+    ///
+    /// # Errors
+    /// * `CommitmentNotFound`        - no commitment was stored for this vault
+    /// * `BeneficiaryAlreadyRevealed`- funds already released via this path
+    /// * `NotExpired`                - vault has not yet expired
+    /// * `EmptyVault`                - vault balance is zero
+    /// * `InvalidZkProof`            - sha256(proof) does not match commitment
+    pub fn reveal_beneficiary(
+        env: Env,
+        vault_id: u64,
+        proof: Bytes,
+        claim: Address,
+    ) -> Result<(), ContractError> {
+        let com_key = DataKey::BeneficiaryCommitment(vault_id);
+        let entry: BeneficiaryCommitment = env
+            .storage()
+            .persistent()
+            .get(&com_key)
+            .ok_or(ContractError::CommitmentNotFound)?;
+
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::RevealedBeneficiary(vault_id))
+        {
+            return Err(ContractError::BeneficiaryAlreadyRevealed);
+        }
+
+        let mut vault = Self::load_vault(&env, vault_id);
+        if vault.status != ReleaseStatus::Locked {
+            return Err(ContractError::BeneficiaryAlreadyRevealed);
+        }
+        if !Self::is_expired(env.clone(), vault_id).unwrap_or(false) {
+            return Err(ContractError::NotExpired);
+        }
+        if vault.balance == 0 {
+            return Err(ContractError::EmptyVault);
+        }
+
+        // Verify: sha256(proof) must equal the stored commitment
+        let proof_hash: BytesN<32> = env.crypto().sha256(&proof).into();
+        if proof_hash != entry.commitment {
+            return Err(ContractError::InvalidZkProof);
+        }
+
+        let amount = vault.balance;
+        let token_client = token::Client::new(&env, &vault.token_address);
+        crate::aml::require_compliant(&env, &claim);
+        token_client.transfer(&env.current_contract_address(), &claim, &amount);
+
+        vault.balance = 0;
+        vault.status = ReleaseStatus::Released;
+        Self::save_vault(&env, vault_id, &vault);
+
+        // Mark as revealed so it cannot be called again
+        let rev_key = DataKey::RevealedBeneficiary(vault_id);
+        let ttl = vault_ttl_ledgers(vault.check_in_interval);
+        env.storage().persistent().set(&rev_key, &claim);
+        env.storage()
+            .persistent()
+            .extend_ttl(&rev_key, VAULT_TTL_THRESHOLD, ttl);
+
+        Self::record_state_transition(
+            &env,
+            vault_id,
+            ReleaseStatus::Locked,
+            ReleaseStatus::Released,
+            &claim,
+        );
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        env.events()
+            .publish((BEN_REVEALED_TOPIC, vault_id), (claim, amount));
+        Ok(())
+    }
 }

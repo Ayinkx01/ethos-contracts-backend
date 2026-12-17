@@ -2181,4 +2181,169 @@ impl TtlVaultContract {
             backup_slice_id,
         ))
     }
+
+    /// Sets a spending limit on a vault, capping the amount released per `trigger_release` call.
+    ///
+    /// Owner-only. Pass `None` to remove the limit.
+    ///
+    /// # Arguments
+    /// * `env` - The Soroban environment
+    /// * `vault_id` - The unique identifier of the vault
+    /// * `limit` - `Some(amount)` to set a limit, `None` to remove it
+    ///
+    /// # Panics
+    /// * Panics if the caller is not the vault owner
+    /// * Panics if `limit` is `Some(0)` or negative
+    pub fn set_spending_limit(env: Env, vault_id: u64, limit: Option<i128>) {
+        let mut vault = Self::load_vault(&env, vault_id);
+        vault.owner.require_auth();
+        if let Some(l) = limit {
+            if l <= 0 {
+                panic_with_error!(&env, ContractError::InvalidAmount);
+            }
+        }
+        vault.spending_limit = limit;
+        Self::save_vault(&env, vault_id, &vault);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        env.events()
+            .publish((SET_SPENDING_LIMIT_TOPIC, vault_id), limit);
+    }
+
+    /// Sets the burn percentage for a vault (0-10000 basis points).
+    /// Owner-only. Pass 0 to disable burning.
+    ///
+    /// # Arguments
+    /// * `env` - The Soroban environment
+    /// * `vault_id` - The unique identifier of the vault
+    /// * `percentage` - Burn percentage in basis points (0-10_000)
+    ///
+    /// # Panics
+    /// * Panics if the caller is not the vault owner
+    /// * Panics if `percentage` > 10_000
+    pub fn set_burn_percentage(env: Env, vault_id: u64, percentage: u32) {
+        let mut vault = Self::load_vault(&env, vault_id);
+        vault.owner.require_auth();
+        if percentage > 10_000 {
+            panic_with_error!(&env, ContractError::InvalidAmount);
+        }
+        vault.burn_percentage = percentage;
+        Self::save_vault(&env, vault_id, &vault);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        env.events()
+            .publish((SET_BURN_PERCENTAGE_TOPIC, vault_id), percentage);
+    }
+
+    /// Temporarily borrows TTL from a lender vault to extend a borrower vault's expiry.
+    ///
+    /// The lender's remaining TTL is reduced by `borrow_seconds`; the borrower's
+    /// `last_check_in` is extended by the same amount. Only the borrower vault owner
+    /// may call this. A `TtlBorrowRecord` is stored for auditability and repayment.
+    ///
+    /// # Errors
+    /// * `Paused`              - contract is paused
+    /// * `NotOwner`            - caller is not borrower vault owner
+    /// * `AlreadyReleased`     - either vault is not Locked
+    /// * `InvalidAmount`       - borrow_seconds is 0 or vaults are the same
+    /// * `InsufficientBalance` - lender does not have enough remaining TTL
+    pub fn borrow_ttl(
+        env: Env,
+        borrower_vault_id: u64,
+        lender_vault_id: u64,
+        caller: Address,
+        borrow_seconds: u64,
+    ) -> Result<(), ContractError> {
+        if Self::load_paused(&env) {
+            return Err(ContractError::Paused);
+        }
+        caller.require_auth();
+        if borrow_seconds == 0 || borrower_vault_id == lender_vault_id {
+            return Err(ContractError::InvalidAmount);
+        }
+        let mut borrower = Self::load_vault(&env, borrower_vault_id);
+        if caller != borrower.owner {
+            return Err(ContractError::NotOwner);
+        }
+        if borrower.status != ReleaseStatus::Locked {
+            return Err(ContractError::AlreadyReleased);
+        }
+        let mut lender = Self::load_vault(&env, lender_vault_id);
+        if lender.status != ReleaseStatus::Locked {
+            return Err(ContractError::AlreadyReleased);
+        }
+        let now = env.ledger().timestamp();
+        let lender_deadline = lender.last_check_in + lender.check_in_interval;
+        let lender_remaining = lender_deadline.saturating_sub(now);
+        if lender_remaining <= borrow_seconds {
+            return Err(ContractError::InsufficientBalance);
+        }
+        borrower.last_check_in = borrower.last_check_in.saturating_add(borrow_seconds);
+        lender.last_check_in = lender.last_check_in.saturating_sub(borrow_seconds);
+        let record = TtlBorrowRecord {
+            lender_vault_id,
+            borrower_vault_id,
+            borrowed_seconds: borrow_seconds,
+            borrowed_at: now,
+            repaid: false,
+        };
+        let key = DataKey::TtlBorrow(borrower_vault_id);
+        let ttl = vault_ttl_ledgers(borrower.check_in_interval);
+        env.storage().persistent().set(&key, &record);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, VAULT_TTL_THRESHOLD, ttl);
+        Self::save_vault(&env, borrower_vault_id, &borrower);
+        Self::save_vault(&env, lender_vault_id, &lender);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        env.events().publish(
+            (TTL_BORROW_TOPIC, borrower_vault_id),
+            (lender_vault_id, borrow_seconds, now),
+        );
+        Ok(())
+    }
+
+    /// Repays a TTL borrow, restoring the lender vault's TTL.
+    ///
+    /// # Errors
+    /// * `NotOwner`               - caller is not borrower vault owner
+    /// * `TtlBorrowNotFound`      - no borrow record exists
+    /// * `TtlBorrowAlreadyRepaid` - borrow was already repaid
+    pub fn repay_ttl_borrow(
+        env: Env,
+        borrower_vault_id: u64,
+        caller: Address,
+    ) -> Result<(), ContractError> {
+        caller.require_auth();
+        let borrower = Self::load_vault(&env, borrower_vault_id);
+        if caller != borrower.owner {
+            return Err(ContractError::NotOwner);
+        }
+        let key = DataKey::TtlBorrow(borrower_vault_id);
+        let mut record: TtlBorrowRecord = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(ContractError::TtlBorrowNotFound)?;
+        if record.repaid {
+            return Err(ContractError::TtlBorrowAlreadyRepaid);
+        }
+        let mut lender = Self::load_vault(&env, record.lender_vault_id);
+        lender.last_check_in = lender.last_check_in.saturating_add(record.borrowed_seconds);
+        Self::save_vault(&env, record.lender_vault_id, &lender);
+        record.repaid = true;
+        env.storage().persistent().set(&key, &record);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        env.events().publish(
+            (TTL_REPAY_TOPIC, borrower_vault_id),
+            (record.lender_vault_id, record.borrowed_seconds),
+        );
+        Ok(())
+    }
 }

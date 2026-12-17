@@ -66,6 +66,10 @@ jobs:
       - name: Check DataKey variants are referenced
         run: scripts/check_datakey_unused.sh
 
+      # Issue #1076: write paths must live outside views.rs (read-only accessors).
+      - name: Check views.rs is read-only
+        run: scripts/check_views_read_only.sh
+
       - name: Build crate
         run: cargo build --package ttl-vault --lib
 

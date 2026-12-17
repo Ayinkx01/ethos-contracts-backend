@@ -1354,4 +1354,136 @@ impl TtlVaultContract {
             .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
         Ok(())
     }
+
+    /// Accepts the beneficiary role for a vault - Issue #397
+    ///
+    /// # Arguments
+    /// * `env` - The Soroban environment
+    /// * `vault_id` - The vault ID
+    /// * `caller` - The beneficiary address (must authorize)
+    ///
+    /// # Returns
+    /// `Ok(())` on success, `Err` on failure
+    pub fn veto_release_condition(
+        env: Env,
+        vault_id: u64,
+        caller: Address,
+    ) -> Result<(), ContractError> {
+        caller.require_auth();
+        let vault = Self::load_vault(&env, vault_id);
+        // Only primary beneficiary (vault.beneficiary)
+        if caller != vault.beneficiary {
+            return Err(ContractError::NotBeneficiary);
+        }
+        // Only before expiry
+        if Self::is_expired(env.clone(), vault_id).unwrap_or(true) {
+            return Err(ContractError::NotExpired);
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::BeneficiaryReleaseConditionVeto(vault_id), &true);
+        // keep storage alive at least as long as the vault
+        env.storage().persistent().extend_ttl(
+            &DataKey::BeneficiaryReleaseConditionVeto(vault_id),
+            VAULT_TTL_THRESHOLD,
+            VAULT_TTL_LEDGERS,
+        );
+        Ok(())
+    }
+
+    pub fn revoke_veto_release_condition(
+        env: Env,
+        vault_id: u64,
+        caller: Address,
+    ) -> Result<(), ContractError> {
+        caller.require_auth();
+        let vault = Self::load_vault(&env, vault_id);
+        if caller != vault.beneficiary {
+            return Err(ContractError::NotBeneficiary);
+        }
+        env.storage()
+            .persistent()
+            .remove(&DataKey::BeneficiaryReleaseConditionVeto(vault_id));
+        Ok(())
+    }
+
+    /// Sets the release condition for a vault.
+    ///
+    /// # Arguments
+    /// * `env` - The Soroban environment
+    /// * `vault_id` - The unique identifier of the vault
+    /// * `caller` - The address of the caller (must be the vault owner)
+    /// * `condition` - The release condition
+    ///
+    /// # Returns
+    /// `Ok(())` on success, `Err` on failure
+    ///
+    /// # Errors
+    /// * `ContractError::NotOwner` - If caller is not the vault owner
+    /// * `ContractError::AlreadyReleased` - If vault is not in Locked status
+    pub fn set_release_condition(
+        env: Env,
+        vault_id: u64,
+        caller: Address,
+        condition: ReleaseCondition,
+    ) -> Result<(), ContractError> {
+        caller.require_auth();
+        let mut vault = Self::load_vault(&env, vault_id);
+        if caller != vault.owner {
+            return Err(ContractError::NotOwner);
+        }
+        if vault.status != ReleaseStatus::Locked {
+            return Err(ContractError::AlreadyReleased);
+        }
+        vault.release_condition = condition;
+        Self::save_vault(&env, vault_id, &vault);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        Ok(())
+    }
+
+    /// Sets multiple release conditions for a vault.
+    /// Replaces any existing conditions.
+    /// # Arguments
+    /// * `env` - The Soroban environment
+    /// * `vault_id` - The vault identifier
+    /// * `caller` - Must be the vault owner
+    /// * `conditions` - Vector of `ReleaseCondition`s
+    /// # Returns
+    /// `Ok(())` on success, `Err` on failure
+    pub fn set_release_conditions(
+        env: Env,
+        vault_id: u64,
+        caller: Address,
+        conditions: Vec<ReleaseCondition>,
+    ) -> Result<(), ContractError> {
+        caller.require_auth();
+        let vault = Self::load_vault(&env, vault_id);
+        if caller != vault.owner {
+            return Err(ContractError::NotOwner);
+        }
+        if vault.status != ReleaseStatus::Locked {
+            return Err(ContractError::AlreadyReleased);
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::ReleaseConditions(vault_id), &conditions);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        Ok(())
+    }
+
+    /// Owner‑initiated panic release.
+    /// Allows the owner to manually release a vault regardless of other conditions.
+    pub fn panic_release(env: Env, vault_id: u64, caller: Address) -> Result<(), ContractError> {
+        caller.require_auth();
+        let vault = Self::load_vault(&env, vault_id);
+        if caller != vault.owner {
+            return Err(ContractError::NotOwner);
+        }
+        Self::trigger_release_internal(env, vault_id, ReleaseTrigger::Manual);
+        Ok(())
+    }
 }

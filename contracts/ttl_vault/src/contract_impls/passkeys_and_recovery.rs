@@ -2501,4 +2501,43 @@ impl TtlVaultContract {
             .persistent()
             .has(&DataKey::RecoveryCodeHash(vault_id))
     }
+
+    /// Extends passkey expiry - Issue #396
+    ///
+    /// # Arguments
+    /// * `env` - The Soroban environment
+    /// * `vault_id` - The vault ID
+    /// * `caller` - The vault owner (must authorize)
+    /// * `passkey_hash` - The passkey hash to extend
+    /// * `new_expiry` - New expiry timestamp
+    ///
+    /// # Returns
+    /// `Ok(())` on success, `Err` on failure
+    pub fn extend_passkey_expiry(
+        env: Env,
+        vault_id: u64,
+        caller: Address,
+        passkey_hash: BytesN<32>,
+        new_expiry: u64,
+    ) -> Result<(), ContractError> {
+        caller.require_auth();
+        let vault = Self::load_vault(&env, vault_id);
+        if caller != vault.owner {
+            return Err(ContractError::NotOwner);
+        }
+        env.storage().persistent().set(
+            &DataKey::PasskeyExpiry(vault_id, passkey_hash.clone()),
+            &new_expiry,
+        );
+        env.storage().persistent().extend_ttl(
+            &DataKey::PasskeyExpiry(vault_id, passkey_hash.clone()),
+            VAULT_TTL_THRESHOLD,
+            VAULT_TTL_LEDGERS,
+        );
+        env.events().publish(
+            (PASSKEY_EXPIRY_EXTENDED_TOPIC, vault_id),
+            (passkey_hash, new_expiry),
+        );
+        Ok(())
+    }
 }
