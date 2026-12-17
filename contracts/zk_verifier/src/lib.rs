@@ -18,6 +18,13 @@ pub const MAX_REASON_SIZE: u32 = 1024;
 /// `mask_proof_fields`), bounding the extra header/checksum overhead added on
 /// top of `MAX_PROOF_SIZE`.
 pub const MAX_EXTERNAL_FORMAT_SIZE: u32 = 8192;
+
+/// The only export format `export_proof_for_verification` accepts. Its value is
+/// written as a single header byte, so it must fit in a `u8`.
+pub const EXPORT_FORMAT_V1: u32 = 1;
+/// Every format value `export_proof_for_verification` accepts. Anything else is
+/// rejected rather than truncated.
+pub const SUPPORTED_EXPORT_FORMATS: [u32; 1] = [EXPORT_FORMAT_V1];
 /// Format/version tag every `verify_lattice_proof` input must be prefixed
 /// with. This is a structural tag only — see [`ZkVerifierContract::is_valid_lattice_proof`]
 /// for what it does and does not prove.
@@ -141,6 +148,8 @@ pub enum VerifierError {
     BatchTooLarge = 22,
     /// The contract is paused.
     Paused = 23,
+    /// `format_type` is not one of `SUPPORTED_EXPORT_FORMATS`.
+    UnsupportedExportFormat = 24,
 }
 
 /// The on-chain format for a conditional ("prove X if Y, else prove Z")
@@ -682,6 +691,9 @@ impl ZkVerifierContract {
     /// `..._external_verification`) because Soroban caps contract function
     /// names at 32 characters; the longer name never compiled.
     pub fn export_proof_for_verification(env: Env, proof: Bytes, format_type: u32) -> Bytes {
+        if !SUPPORTED_EXPORT_FORMATS.contains(&format_type) {
+            panic_with_error!(&env, VerifierError::UnsupportedExportFormat);
+        }
         if proof.is_empty() {
             panic_with_error!(&env, VerifierError::EmptyProof);
         }
