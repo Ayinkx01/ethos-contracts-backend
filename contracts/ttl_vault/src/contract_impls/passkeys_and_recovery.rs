@@ -306,19 +306,6 @@ impl TtlVaultContract {
         Ok(true)
     }
 
-    #[allow(clippy::unnecessary_wraps)] // contract fn: Result kept for forward-compat error paths
-    pub fn record_passkey_rotation(
-        env: Env,
-        vault_id: u64,
-        passkey_hash: BytesN<32>,
-    ) -> Result<(), ContractError> {
-        env.storage().persistent().set(
-            &DataKey::LastPasskeyRotation(vault_id, passkey_hash),
-            &env.ledger().timestamp(),
-        );
-        Ok(())
-    }
-
     /// Number of `AuditEntry` items stored in a single page key.
     /// Appends only touch the current tail page, so per-operation write cost is
     /// O(PAGE_SIZE) rather than O(total history).
@@ -1554,6 +1541,17 @@ impl TtlVaultContract {
         // hash followed by an add of the new hash, both at the current timestamp.
         Self::log_passkey_audit_entry(&env, vault_id, "remove", &caller, &old_passkey_hash);
         Self::log_passkey_audit_entry(&env, vault_id, "add", &caller, &new_passkey_hash);
+        // Issue #1047: the rotation timestamp used by `enforce_passkey_rotation` is
+        // written here, by the owner-authorised rotation path only.
+        let rotation_key = DataKey::LastPasskeyRotation(vault_id, new_passkey_hash.clone());
+        env.storage()
+            .persistent()
+            .set(&rotation_key, &env.ledger().timestamp());
+        env.storage().persistent().extend_ttl(
+            &rotation_key,
+            VAULT_TTL_THRESHOLD,
+            vault_ttl_ledgers(vault.check_in_interval as u64),
+        );
         env.events().publish(
             (ROTATE_PASSKEY_TOPIC, vault_id),
             (old_passkey_hash, new_passkey_hash),
