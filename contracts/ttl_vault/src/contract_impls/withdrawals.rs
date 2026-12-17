@@ -437,6 +437,12 @@ impl TtlVaultContract {
     /// * `reason` - The reason for rollback
     /// * `caller` - The caller address (must be vault owner)
     ///
+    /// The rolled-back amount is returned to the contract: the caller transfers
+    /// `rollback_amount` tokens in before the vault balance is credited. This
+    /// keeps the contract's token holdings equal to the sum of vault balances.
+    /// Crediting the balance without a token transfer would create balance that
+    /// no tokens back, which other vaults could then withdraw.
+    ///
     /// # Returns
     /// `Ok(())` on success
     pub fn rollback_withdrawal(
@@ -465,6 +471,9 @@ impl TtlVaultContract {
             timestamp: now,
             reason,
         };
+
+        let token_client = token::Client::new(&env, &vault.token_address);
+        token_client.transfer(&caller, &env.current_contract_address(), &rollback_amount);
 
         vault.balance += rollback_amount;
         Self::save_vault(&env, vault_id, &vault);
