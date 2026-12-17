@@ -4,6 +4,7 @@ members = [
     "contracts/ttl_vault",
     "contracts/zk_verifier",
     "contracts/sbt",
+    "contracts/escrow",
     "backend",
 ]
 exclude = [

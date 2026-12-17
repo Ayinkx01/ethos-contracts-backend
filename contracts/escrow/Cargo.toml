@@ -1,0 +1,18 @@
+[package]
+name = "escrow"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+soroban-sdk = { version = "29.0.1", features = ["alloc"] }
+
+[dev-dependencies]
+sbt = { path = "../sbt" }
+soroban-sdk = { version = "29.0.1", features = ["testutils"] }
