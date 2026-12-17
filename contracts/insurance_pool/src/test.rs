@@ -707,3 +707,91 @@ fn coverage_duration_is_capped_at_maximum() {
     assert!(client.get_coverage(&2).is_none());
     assert_eq!(ctx.token().balance(&other), 1_000);
 }
+
+// ── payout priority when the reserve is short (#1106) ────────────────────────
+
+/// Two vaults with 1_000 of coverage each, no premium, and a reserve of 500
+/// funded directly. Each owner files a claim: `a` on vault 1 and `b` on vault 2.
+fn short_reserve_claims(a: i128, b: i128) -> (Ctx, Address, Address, u64, u64) {
+    let ctx = Ctx::new(0);
+    let owner_a = ctx.buy(1, 1_000, YEAR);
+    let owner_b = ctx.buy(2, 1_000, YEAR);
+    ctx.fund(500);
+    let id_a = ctx
+        .client()
+        .file_claim(&owner_a, &1, &a, &evidence(&ctx.env));
+    let id_b = ctx
+        .client()
+        .file_claim(&owner_b, &2, &b, &evidence(&ctx.env));
+    (ctx, owner_a, owner_b, id_a, id_b)
+}
+
+#[test]
+fn equal_claims_on_short_reserve_are_paid_equally_in_either_order() {
+    let (ctx, _, _, id_a, id_b) = short_reserve_claims(1_000, 1_000);
+    // Reserve 500 against 2_000 pending: each claim gets a quarter of its request.
+    assert_eq!(ctx.client().process_claim(&ctx.admin, &id_b, &true), 250);
+    assert_eq!(ctx.client().process_claim(&ctx.admin, &id_a, &true), 250);
+    assert_eq!(ctx.client().get_reserve(), 0);
+    assert_eq!(ctx.token().balance(&ctx.id), 0);
+}
+
+#[test]
+fn unequal_claims_on_short_reserve_share_the_reserve_proportionally() {
+    let (ctx, owner_a, owner_b, id_a, id_b) = short_reserve_claims(300, 700);
+    let before_a = ctx.token().balance(&owner_a);
+    let before_b = ctx.token().balance(&owner_b);
+    // Reserve 500 against 1_000 pending: each claim gets half of its request.
+    assert_eq!(ctx.client().process_claim(&ctx.admin, &id_a, &true), 150);
+    assert_eq!(ctx.client().process_claim(&ctx.admin, &id_b, &true), 350);
+    assert_eq!(ctx.token().balance(&owner_a), before_a + 150);
+    assert_eq!(ctx.token().balance(&owner_b), before_b + 350);
+    assert_eq!(ctx.client().get_reserve(), 0);
+    assert_eq!(
+        ctx.client().get_claim(&id_b).unwrap().status,
+        ClaimStatus::PartiallyPaid
+    );
+}
+
+#[test]
+fn claims_are_paid_in_full_when_reserve_covers_all_pending() {
+    let (ctx, _, _, id_a, id_b) = short_reserve_claims(200, 300);
+    // Reserve 500 covers 500 pending exactly.
+    assert_eq!(ctx.client().process_claim(&ctx.admin, &id_a, &true), 200);
+    assert_eq!(ctx.client().process_claim(&ctx.admin, &id_b, &true), 300);
+    assert_eq!(
+        ctx.client().get_claim(&id_a).unwrap().status,
+        ClaimStatus::Paid
+    );
+    assert_eq!(
+        ctx.client().get_claim(&id_b).unwrap().status,
+        ClaimStatus::Paid
+    );
+}
+
+#[test]
+fn rejected_claim_releases_its_share_of_the_reserve() {
+    let (ctx, _, _, id_a, id_b) = short_reserve_claims(300, 700);
+    assert_eq!(ctx.client().process_claim(&ctx.admin, &id_a, &false), 0);
+    // With claim a gone, claim b is the only pending claim and the reserve covers it.
+    assert_eq!(ctx.client().process_claim(&ctx.admin, &id_b, &true), 500);
+}
+
+#[test]
+fn closed_expired_claim_releases_its_share_of_the_reserve() {
+    let (ctx, _, _, id_a, id_b) = short_reserve_claims(300, 700);
+    // Claim a passes its deadline while claim b is decided in time. Both were
+    // filed at START, so the deadline is START + CLAIM_DECISION_WINDOW_SECS;
+    // decide b first, then close a.
+    assert_eq!(ctx.client().process_claim(&ctx.admin, &id_b, &true), 350);
+
+    ctx.set_time(START + CLAIM_DECISION_WINDOW_SECS + 1);
+    ctx.client().close_expired_claim(&ctx.admin, &id_a);
+    assert_eq!(ctx.client().get_reserve(), 150);
+    // Nothing else is pending, so a new claim is paid in full from what is left.
+    let owner_c = ctx.buy(3, 1_000, YEAR);
+    let id_c = ctx
+        .client()
+        .file_claim(&owner_c, &3, &100, &evidence(&ctx.env));
+    assert_eq!(ctx.client().process_claim(&ctx.admin, &id_c, &true), 100);
+}

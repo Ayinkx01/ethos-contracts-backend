@@ -18,6 +18,13 @@
 //! * Claims must be filed while coverage is in force. A payout is capped by
 //!   the reserve, so a claim can be partially paid. The unpaid part stays
 //!   payable under the same coverage until it expires.
+//! * Payout priority when the reserve is short (#1106): pro rata, not
+//!   first-come. An approved claim is paid `requested * reserve /
+//!   total_pending`, where `total_pending` is the sum of all claims still
+//!   pending, including this one. Every claim therefore receives the same
+//!   fraction of its request, regardless of the order it is decided in. When
+//!   the reserve covers all pending claims, each is paid in full. Rounding
+//!   down keeps the total paid within the reserve.
 //! * A new coverage may replace an old one only after the old one has expired
 //!   and no claim on it is pending.
 //! * Each claim has a decision deadline of `CLAIM_DECISION_WINDOW_SECS` from
@@ -63,6 +70,7 @@ enum DataKey {
     NextClaimId,
     Coverage(u64),
     Claim(u64),
+    TotalPending,
 }
 
 /// Coverage held for one vault.
@@ -285,6 +293,7 @@ impl InsurancePool {
 
         coverage.pending += requested;
         Self::write_coverage(&env, vault_id, &coverage);
+        Self::add_total_pending(&env, requested);
 
         let id = Self::next_claim_id(&env);
         let claim = Claim {
@@ -307,9 +316,9 @@ impl InsurancePool {
         Ok(id)
     }
 
-    /// Admin only. Decides a pending claim. Approval pays the requested amount
-    /// up to the reserve balance. Rejection releases the pending amount.
-    /// Returns the amount paid.
+    /// Admin only. Decides a pending claim. Approval pays the claim's pro-rata
+    /// share of the reserve (see the module docs on payout priority). Rejection
+    /// releases the pending amount. Returns the amount paid.
     pub fn process_claim(
         env: Env,
         admin: Address,
@@ -326,7 +335,15 @@ impl InsurancePool {
         }
         let mut coverage =
             Self::read_coverage(&env, claim.vault_id).ok_or(InsuranceError::CoverageNotFound)?;
+        // Work out the payout before any state changes, while every pending
+        // claim, including this one, still counts toward the total.
+        let payout = if approve {
+            Self::payout_share(&env, claim.requested)?
+        } else {
+            0
+        };
         coverage.pending -= claim.requested;
+        Self::sub_total_pending(&env, claim.requested);
 
         if !approve {
             claim.status = ClaimStatus::Rejected;
@@ -337,7 +354,6 @@ impl InsurancePool {
             return Ok(0);
         }
 
-        let payout = claim.requested.min(Self::reserve(&env));
         if payout > 0 {
             Self::push_tokens(&env, &claim.owner, payout);
             Self::sub_reserve(&env, payout);
@@ -376,6 +392,7 @@ impl InsurancePool {
         let mut coverage =
             Self::read_coverage(&env, claim.vault_id).ok_or(InsuranceError::CoverageNotFound)?;
         coverage.pending -= claim.requested;
+        Self::sub_total_pending(&env, claim.requested);
         claim.status = ClaimStatus::Expired;
 
         Self::write_coverage(&env, claim.vault_id, &coverage);
@@ -469,6 +486,44 @@ impl InsurancePool {
             .checked_add(amount)
             .unwrap_or_else(|| panic_with_error!(env, InsuranceError::InvalidAmount));
         env.storage().instance().set(&DataKey::Reserve, &next);
+    }
+
+    /// Sum of `requested` over all claims still pending.
+    fn total_pending(env: &Env) -> i128 {
+        env.storage()
+            .instance()
+            .get(&DataKey::TotalPending)
+            .unwrap_or(0)
+    }
+
+    fn add_total_pending(env: &Env, amount: i128) {
+        env.storage()
+            .instance()
+            .set(&DataKey::TotalPending, &(Self::total_pending(env) + amount));
+    }
+
+    fn sub_total_pending(env: &Env, amount: i128) {
+        env.storage()
+            .instance()
+            .set(&DataKey::TotalPending, &(Self::total_pending(env) - amount));
+    }
+
+    /// Pro-rata payout for a claim of `requested` when the reserve must cover
+    /// every pending claim. Pays in full while the reserve covers them all;
+    /// otherwise pays `requested * reserve / total_pending`, rounded down.
+    /// Each payout keeps the reserve-to-pending ratio, so claims decided later
+    /// receive the same fraction as earlier ones and the reserve never goes
+    /// negative. Rounding dust stays in the reserve.
+    fn payout_share(env: &Env, requested: i128) -> Result<i128, InsuranceError> {
+        let reserve = Self::reserve(env);
+        let total = Self::total_pending(env);
+        if reserve >= total {
+            return Ok(requested);
+        }
+        requested
+            .checked_mul(reserve)
+            .map(|scaled| scaled / total)
+            .ok_or(InsuranceError::InvalidAmount)
     }
 
     fn sub_reserve(env: &Env, amount: i128) {
