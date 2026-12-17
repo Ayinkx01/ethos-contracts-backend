@@ -448,6 +448,7 @@ impl TtlVaultContract {
         vault_id: u64,
         caller: Address,
     ) -> Result<(), ContractError> {
+        Self::assert_not_paused(&env);
         caller.require_auth();
         let vault = Self::load_vault(&env, vault_id);
         // Only primary beneficiary (vault.beneficiary)
@@ -531,6 +532,7 @@ impl TtlVaultContract {
         vault_id: u64,
         caller: Address,
     ) -> Result<(), ContractError> {
+        Self::assert_not_paused(&env);
         caller.require_auth();
         let vault = Self::load_vault(&env, vault_id);
         let is_primary = caller == vault.beneficiary;
@@ -807,6 +809,7 @@ impl TtlVaultContract {
         vault_id: u64,
         beneficiary: Address,
     ) -> Result<i128, ContractError> {
+        Self::assert_not_paused(&env);
         let mut vault = Self::load_vault(&env, vault_id);
         if vault.status != ReleaseStatus::Released {
             return Err(ContractError::AlreadyReleased);
@@ -2205,6 +2208,7 @@ impl TtlVaultContract {
         proof: Bytes,
         claim: Address,
     ) -> Result<(), ContractError> {
+        Self::assert_not_paused(&env);
         let com_key = DataKey::BeneficiaryCommitment(vault_id);
         let entry: BeneficiaryCommitment = env
             .storage()

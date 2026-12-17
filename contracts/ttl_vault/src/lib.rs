@@ -239,6 +239,8 @@ mod composition_rules_tests;
 mod invariant_tests;
 #[cfg(test)]
 mod lifecycle_tests;
+#[cfg(test)]
+mod pause_gating_tests;
 // QUARANTINED: this test module calls contract APIs that are not yet
 // implemented in lib.rs (see git history). Re-enable once they exist.
 // #[cfg(test)]

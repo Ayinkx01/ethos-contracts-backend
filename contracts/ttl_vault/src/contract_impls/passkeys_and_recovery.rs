@@ -76,6 +76,7 @@ impl TtlVaultContract {
     }
 
     pub fn execute_approved_withdrawal(env: Env, vault_id: u64) -> Result<(), ContractError> {
+        Self::assert_not_paused(&env);
         let req: WithdrawalApprovalRequest = env
             .storage()
             .persistent()

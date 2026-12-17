@@ -158,6 +158,7 @@ impl TtlVaultContract {
         schedule_id: u32,
         caller: Address,
     ) -> Result<(), ContractError> {
+        Self::assert_not_paused(&env);
         caller.require_auth();
         let mut vault = Self::load_vault(&env, vault_id);
         if caller != vault.owner {

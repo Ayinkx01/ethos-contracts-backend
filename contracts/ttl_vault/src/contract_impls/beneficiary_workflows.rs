@@ -953,6 +953,7 @@ impl TtlVaultContract {
         proposal_id: u64,
         caller: Address,
     ) -> Result<(), ContractError> {
+        Self::assert_not_paused(&env);
         caller.require_auth();
         let vault = Self::load_vault(&env, vault_id);
         if caller != vault.owner {

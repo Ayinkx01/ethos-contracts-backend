@@ -331,6 +331,7 @@ impl TtlVaultContract {
         beneficiary: Address,
         caller: Address,
     ) -> Result<(), ContractError> {
+        Self::assert_not_paused(&env);
         if amount <= 0 {
             return Err(ContractError::InvalidAmount);
         }
@@ -388,6 +389,7 @@ impl TtlVaultContract {
         vault_id: u64,
         caller: Address,
     ) -> Result<(), ContractError> {
+        Self::assert_not_paused(&env);
         caller.require_auth();
 
         let mut vault = Self::load_vault(&env, vault_id);
@@ -444,6 +446,7 @@ impl TtlVaultContract {
         reason: String,
         caller: Address,
     ) -> Result<(), ContractError> {
+        Self::assert_not_paused(&env);
         if rollback_amount <= 0 {
             return Err(ContractError::InvalidAmount);
         }
