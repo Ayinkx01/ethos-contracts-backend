@@ -110,11 +110,11 @@ impl TtlVaultContract {
         recovery_code: String,
         required: u32,
     ) -> Result<(), ContractError> {
-        caller.require_auth();
         let vault = Self::load_vault(&env, vault_id);
         if caller != vault.owner {
             return Err(ContractError::NotOwner);
         }
+        vault.owner.require_auth();
         let contacts: Vec<Address> = env
             .storage()
             .persistent()
