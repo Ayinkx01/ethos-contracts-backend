@@ -306,11 +306,13 @@ pub struct SbtContract;
 impl SbtContract {
     // ---- admin/lifecycle ----
 
-    pub fn initialize(env: Env, admin: Address) {
-        if env.storage().instance().has(&DataKey::Admin) {
-            panic_with_error!(&env, SbtError::AlreadyInitialized);
-        }
-        admin.require_auth();
+    /// Constructor: sets the admin as part of the deployment transaction.
+    ///
+    /// Soroban runs this exactly once, atomically with contract creation
+    /// (`stellar contract deploy ... -- --admin <ADDRESS>`). There is no
+    /// separate `initialize` call that another account could win by calling
+    /// first, so the admin is always the address the deployer passed in.
+    pub fn __constructor(env: Env, admin: Address) {
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::NextTokenId, &0u64);
     }

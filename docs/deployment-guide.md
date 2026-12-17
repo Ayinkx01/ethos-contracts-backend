@@ -97,6 +97,39 @@ stellar contract invoke \
 
 For native XLM, use the standard Stellar asset contract address.
 
+### 4. Initialisation order: SBT, ZK Verifier and Insurance Pool
+
+These contracts have no `initialize` function. Their admin (and, for the
+insurance pool, its token and premium rate) is set by a constructor that runs
+inside the deployment transaction, so the admin cannot be claimed by another
+account between deployment and setup.
+
+1. Build the wasm for the contract (see [Build for Production](#1-build-for-production)).
+2. Deploy and pass the constructor arguments after `--`:
+
+   ```bash
+   # SBT and ZK verifier
+   stellar contract deploy \
+     --network mainnet \
+     --source-account deployer-mainnet \
+     --wasm target/wasm32-unknown-unknown/release/sbt.wasm \
+     -- --admin <ADMIN_PUBLIC_KEY>
+
+   # Insurance pool
+   stellar contract deploy \
+     --network mainnet \
+     --source-account deployer-mainnet \
+     --wasm target/wasm32-unknown-unknown/release/insurance_pool.wasm \
+     -- --admin <ADMIN_PUBLIC_KEY> --token <STELLAR_ASSET_ADDRESS> --premium_rate_bps <BPS>
+   ```
+
+3. Confirm the admin before relying on the contract: an admin-only call from
+   any other account (for example `mint` on the SBT contract) must fail.
+
+Do not deploy first and call a separate setup function afterwards. Deploying
+with the wrong `--admin` cannot be corrected on-chain, so redeploy and confirm
+the admin address character by character before deploying to mainnet.
+
 ## Reproducible Builds
 
 Mainnet WASM artifacts must be byte-for-byte reproducible from source so

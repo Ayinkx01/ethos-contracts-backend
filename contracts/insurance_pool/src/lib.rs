@@ -110,16 +110,16 @@ pub struct InsurancePool;
 
 #[contractimpl]
 impl InsurancePool {
-    /// One-time setup. `premium_rate_bps` is the annual premium rate in basis
+    /// Constructor, run atomically as part of deployment
+    /// (`stellar contract deploy ... -- --admin <ADDRESS> --token <ADDRESS>
+    /// --premium_rate_bps <BPS>`). The admin is therefore fixed in the same
+    /// transaction that creates the contract and cannot be claimed first by
+    /// another account. `premium_rate_bps` is the annual premium rate in basis
     /// points, for example 500 means 5% of coverage per year.
-    pub fn initialize(env: Env, admin: Address, token: Address, premium_rate_bps: u32) {
-        if env.storage().instance().has(&DataKey::Admin) {
-            panic_with_error!(&env, InsuranceError::AlreadyInitialized);
-        }
+    pub fn __constructor(env: Env, admin: Address, token: Address, premium_rate_bps: u32) {
         if premium_rate_bps > MAX_PREMIUM_RATE_BPS {
             panic_with_error!(&env, InsuranceError::InvalidRate);
         }
-        admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::Token, &token);
         env.storage()

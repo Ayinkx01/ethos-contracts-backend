@@ -7,7 +7,7 @@ mint/holder model it implements four features tracked as issues #48-#51.
 
 ## Core Model
 
-- `initialize(env, admin)` — sets the issuer authority.
+- `__constructor(env, admin)` — sets the issuer authority as part of deployment. There is no separate `initialize` call; see [Initialisation order](deployment-guide.md#4-initialisation-order-sbt-zk-verifier-and-insurance-pool).
 - `mint_sbt(env, owner, metadata) -> u64` — admin-only issuance, returns `sbt_id`.
 - `get_holder`, `get_metadata`, `get_schema_version` — read accessors.
 
@@ -107,7 +107,7 @@ using this contract to guard high-value identities.
 
 | Code | Name | Description |
 |------|------|--------------|
-| 1 | AlreadyInitialized | Contract already initialized |
+| 1 | AlreadyInitialized | Not returned since the admin moved to the deploy-time constructor; code kept for stability |
 | 2 | NotInitialized | Contract not yet initialized |
 | 3 | NotAttestor | Caller is not a registered identity attestor |
 | 4 | SbtNotFound | No SBT exists with the given id |

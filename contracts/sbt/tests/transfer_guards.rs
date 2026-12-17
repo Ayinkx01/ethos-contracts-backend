@@ -17,10 +17,9 @@ struct Fixture<'a> {
 fn setup<'a>() -> Fixture<'a> {
     let env = Env::default();
     env.mock_all_auths();
-    let contract_id = env.register(SbtContract, ());
-    let client = SbtContractClient::new(&env, &contract_id);
     let admin = Address::generate(&env);
-    client.initialize(&admin);
+    let contract_id = env.register(SbtContract, (&admin,));
+    let client = SbtContractClient::new(&env, &contract_id);
     let owner = Address::generate(&env);
     Fixture { env, client, owner }
 }
