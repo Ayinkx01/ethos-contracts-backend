@@ -180,6 +180,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Implemented Backend Cache for Frequent Vault Queries
 
 ### Fixed
+- `accept_admin` rejects a pending admin with no proposal timestamp instead of treating the missing timestamp as 0 and skipping the timelock. Storage defaults are classified in `docs/storage-default-audit.md` (#1077)
 - Align backend crate metadata with the existing 1.0.0 changelog release (#959)
 - Return 400 (malformed) or 413 (too large) `DecompressionError`s from request body decompression instead of string errors (#930)
 - Return a typed `MetricError` for invalid or conflicting custom metric registrations; kind conflicts now respond 409 (#929)

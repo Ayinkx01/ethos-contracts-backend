@@ -1150,11 +1150,14 @@ impl TtlVaultContract {
             .get(&DataKey::PendingAdmin)
             .unwrap_or_else(|| panic_with_error!(&env, ContractError::NoPendingAdmin));
         pending.require_auth();
+        // A pending admin without a proposal timestamp cannot have been proposed
+        // through `propose_new_admin`. Treating the missing timestamp as 0 would
+        // make the timelock already elapsed, so reject the transfer instead (#1077).
         let proposed_at: u64 = env
             .storage()
             .instance()
             .get(&DataKey::AdminTransferProposedAt)
-            .unwrap_or(0);
+            .unwrap_or_else(|| panic_with_error!(&env, ContractError::NoPendingAdmin));
         if env.ledger().timestamp() < proposed_at + ADMIN_TRANSFER_TIMELOCK {
             panic_with_error!(&env, ContractError::AdminTransferTimeLocked);
         }

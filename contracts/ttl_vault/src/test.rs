@@ -6734,6 +6734,25 @@ fn test_accept_admin_blocked_before_timelock() {
 }
 
 #[test]
+#[should_panic(expected = "Error(Contract, #11)")]
+fn test_accept_admin_rejects_pending_admin_without_proposal_timestamp() {
+    // Issue #1077: a pending admin with no proposal timestamp must not be
+    // accepted. A missing timestamp used to read as 0 and bypass the timelock.
+    let (env, _, _, _, _, client) = setup();
+    let new_admin = Address::generate(&env);
+
+    env.as_contract(&client.address, || {
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingAdmin, &new_admin);
+    });
+
+    env.ledger().with_mut(|l| l.timestamp += 86_401);
+
+    client.accept_admin();
+}
+
+#[test]
 fn test_accept_admin_allowed_after_timelock() {
     let (env, _, _, admin, _, client) = setup();
     let new_admin = Address::generate(&env);
