@@ -79,7 +79,7 @@ fn test_rotate_passkey_logs_remove_then_add_entries() {
     // legacy single-passkey data via a raw storage write (see
     // trigger_release_bench_tests.rs for this pattern).
     {
-        let mut vault = client.get_vault(&vault_id);
+        let mut vault = client.get_vault(&vault_id).unwrap();
         vault.passkey_hash = Some(Bytes::from_array(&env, &old_hash.to_array()));
         env.as_contract(&client.address, || {
             env.storage()

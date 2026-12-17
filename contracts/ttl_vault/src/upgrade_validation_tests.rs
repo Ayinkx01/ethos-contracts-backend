@@ -108,18 +108,9 @@ fn changing_function_signatures_is_rejected_even_when_export_count_is_unchanged(
     let changed_signature_hash = schema_hash(&env, 3);
     client.set_upgrade_manifest_signed(&10u32, &5u32, &storage_hash, &signature_hash);
 
-    client.validate_upgrade_signed(
-        &10u32,
-        &5u32,
-        &storage_hash,
-        &signature_hash,
-    );
-    let result = client.try_validate_upgrade_signed(
-        &10u32,
-        &5u32,
-        &storage_hash,
-        &changed_signature_hash,
-    );
+    client.validate_upgrade_signed(&10u32, &5u32, &storage_hash, &signature_hash);
+    let result =
+        client.try_validate_upgrade_signed(&10u32, &5u32, &storage_hash, &changed_signature_hash);
     assert!(result.is_err());
 }
 
@@ -130,12 +121,7 @@ fn signature_validation_requires_a_signature_baseline() {
     let signature_hash = schema_hash(&env, 2);
     client.set_upgrade_manifest(&10u32, &5u32, &storage_hash);
 
-    let result = client.try_validate_upgrade_signed(
-        &10u32,
-        &5u32,
-        &storage_hash,
-        &signature_hash,
-    );
+    let result = client.try_validate_upgrade_signed(&10u32, &5u32, &storage_hash, &signature_hash);
     assert!(result.is_err());
 }
 
