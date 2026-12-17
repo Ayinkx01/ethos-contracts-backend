@@ -128,6 +128,8 @@ pub enum SbtError {
     CompositionTooDeep = 31,
     /// A composition component list references the SBT itself or forms a cycle.
     InvalidCompositionGraph = 32,
+    /// The SBT is held in an active (unreleased) escrow and cannot change holder.
+    EscrowActive = 33,
 }
 
 /// Storage key discriminants. All per-token state is keyed by `sbt_id`.
@@ -763,6 +765,7 @@ impl SbtContract {
 
         for (sbt_id, instruction) in sbt_ids.iter().zip(transfers.iter()) {
             let owner = Self::require_owner(&env, sbt_id);
+            Self::ensure_transferable(&env, sbt_id);
             if !Self::evaluate_condition(&env, sbt_id, &owner, &instruction.condition) {
                 panic_with_error!(&env, SbtError::TransferConditionNotMet);
             }
@@ -944,10 +947,8 @@ impl SbtContract {
         // attempt budget is consumed.
         Self::load_owner(&env, sbt_id);
 
-        // A fractionally-owned SBT has no single holder to reassign.
-        if Self::is_fractional(env.clone(), sbt_id) {
-            panic_with_error!(&env, SbtError::FractionalOwnershipExists);
-        }
+        // A fractionally-owned or escrowed SBT must not change holder.
+        Self::ensure_transferable(&env, sbt_id);
 
         Self::enforce_recovery_rate_limit(&env, sbt_id);
 
@@ -1107,6 +1108,27 @@ impl SbtContract {
         let owner = Self::load_owner(env, sbt_id);
         owner.require_auth();
         owner
+    }
+
+    /// Guards every path that changes an SBT's holder. A credential cannot
+    /// change holder while it is fractionally owned (no single holder to
+    /// reassign) or while an unreleased escrow is pending on it.
+    fn ensure_transferable(env: &Env, sbt_id: u64) {
+        if Self::is_fractional(env.clone(), sbt_id) {
+            panic_with_error!(env, SbtError::FractionalOwnershipExists);
+        }
+        if Self::has_active_escrow(env, sbt_id) {
+            panic_with_error!(env, SbtError::EscrowActive);
+        }
+    }
+
+    /// True when the SBT has an escrow record that has not been released.
+    fn has_active_escrow(env: &Env, sbt_id: u64) -> bool {
+        env.storage()
+            .persistent()
+            .get::<DataKey, EscrowRecord>(&DataKey::Escrow(sbt_id))
+            .map(|escrow| !escrow.released)
+            .unwrap_or(false)
     }
 
     fn has_active_delegation(env: &Env, sbt_id: u64) -> bool {
