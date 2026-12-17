@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 env:
-  STELLAR_CLI_VERSION: "21.4.0"
+  STELLAR_CLI_VERSION: "25.2.0"
 
 # Workflow-level default is read-only. The smoke-test job also files and
 # comments on a failure issue (github-script step), so it alone gets
@@ -41,9 +41,6 @@ jobs:
           key: ${{ runner.os }}-cargo-wasm-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-wasm-
 
-      - name: Build contract WASM
-        run: cargo build --package ttl-vault --target wasm32v1-none --release
-
       - name: Install Stellar CLI
         run: |
           curl -sSfL \
@@ -51,6 +48,9 @@ jobs:
             | tar xz -C /tmp
           sudo mv /tmp/stellar /usr/local/bin/stellar
           stellar --version
+
+      - name: Build contract WASM
+        run: stellar contract build --package ttl-vault
 
       # Generate per-run key names so parallel runs don't collide in the
       # local stellar-cli config store.

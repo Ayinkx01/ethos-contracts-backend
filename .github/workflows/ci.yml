@@ -77,11 +77,16 @@ jobs:
           cargo run --package ethos-protocol-backend --bin doc_generator -- \
             --module feature_flags --output docs/generated/feature_flags.md
 
+      - name: Install Stellar CLI
+        run: |
+          curl -sSfL "https://github.com/stellar/stellar-cli/releases/download/v25.2.0/stellar-cli-25.2.0-x86_64-unknown-linux-gnu.tar.gz" | tar xz -C /tmp
+          sudo mv /tmp/stellar /usr/local/bin/stellar
+
       # Build the deployable artifact before tests so the upgrade simulation
       # can install and replace a real Soroban WASM contract.
       - name: Build WASM artifact
         id: wasm-build
-        run: cargo build --package ttl-vault --target wasm32v1-none --release
+        run: stellar contract build --package ttl-vault
 
       # ── Required check (Issue #424) ─────────────────────────────────────────
       # Runs ALL #[cfg(test)] modules, which includes:

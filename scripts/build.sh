@@ -42,9 +42,9 @@ for var in "${REQUIRED_VARS[@]}"; do
 done
 
 echo "Building Ethos-Protocol contracts (rustc pinned to ${EXPECTED_RUST_VERSION})..."
-cargo build --target wasm32v1-none --release --manifest-path contracts/ttl_vault/Cargo.toml
-cargo build --target wasm32v1-none --release --manifest-path contracts/zk_verifier/Cargo.toml
-cargo build --target wasm32v1-none --release --manifest-path contracts/sbt/Cargo.toml
+stellar contract build --package ttl-vault
+stellar contract build --package zk-verifier
+stellar contract build --package sbt
 echo "Build complete."
 
 # ─── Emit build artifact hashes ───────────────────────────────────────────────
