@@ -245,6 +245,8 @@ mod pause_gating_tests;
 mod balance_conservation_tests;
 #[cfg(test)]
 mod ttl_borrow_repay_cap_tests;
+#[cfg(test)]
+mod payout_trigger_policy_tests;
 // QUARANTINED: this test module calls contract APIs that are not yet
 // implemented in lib.rs (see git history). Re-enable once they exist.
 // #[cfg(test)]

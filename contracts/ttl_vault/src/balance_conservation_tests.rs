@@ -208,7 +208,7 @@ fn test_conservation_holds_across_vesting_claim() {
     assert_conservation(&w, &ids, "trigger_release");
 
     w.env.ledger().with_mut(|l| l.timestamp += 100);
-    w.client.claim_vested_installment(&id);
+    w.client.claim_vested_installment(&id, &w.beneficiary);
     assert_conservation(&w, &ids, "claim_vested_installment");
 }
 

@@ -235,7 +235,7 @@ client.set_vesting_bonus(&vault_id, &owner, &100u32, &604_800u64);
 client.set_beneficiary_vesting(&vault_id, &owner, &ben, &start, &interval, &4u32, &0u64);
 
 // Beneficiary claims on time and gets bonus
-let amount = client.claim_with_bonus(&vault_id)?;
+let amount = client.claim_with_bonus(&vault_id, &beneficiary)?;
 // Receives: installment_amount * 1.01
 ```
 
