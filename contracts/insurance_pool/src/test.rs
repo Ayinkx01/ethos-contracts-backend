@@ -11,6 +11,10 @@ const RATE_BPS: u32 = 500; // 5% of coverage per year
 const YEAR: u64 = 365 * 86_400;
 const START: u64 = 1_000;
 
+fn evidence(env: &Env) -> String {
+    String::from_str(env, "ipfs://bafybeigevidence")
+}
+
 struct Ctx {
     env: Env,
     admin: Address,
@@ -259,7 +263,8 @@ fn expired_coverage_without_pending_claims_can_be_replaced() {
 fn pending_claim_blocks_replacement_even_after_expiry() {
     let ctx = Ctx::new(RATE_BPS);
     let owner = ctx.buy(1, 1_000, 100);
-    ctx.client().file_claim(&owner, &1, &500);
+    ctx.client()
+        .file_claim(&owner, &1, &500, &evidence(&ctx.env));
 
     ctx.set_time(START + 101);
     ctx.mint(&owner, 1_000);
@@ -281,7 +286,7 @@ fn claim_requires_coverage_owner() {
 
     let err = ctx
         .client()
-        .try_file_claim(&stranger, &1, &100)
+        .try_file_claim(&stranger, &1, &100, &evidence(&ctx.env))
         .unwrap_err()
         .unwrap();
     assert_eq!(err, InsuranceError::NotCoverageOwner);
@@ -294,7 +299,7 @@ fn claim_on_vault_without_coverage_is_rejected() {
 
     let err = ctx
         .client()
-        .try_file_claim(&owner, &9, &100)
+        .try_file_claim(&owner, &9, &100, &evidence(&ctx.env))
         .unwrap_err()
         .unwrap();
     assert_eq!(err, InsuranceError::CoverageNotFound);
@@ -308,7 +313,7 @@ fn claim_after_expiry_is_rejected() {
     ctx.set_time(START + 101);
     let err = ctx
         .client()
-        .try_file_claim(&owner, &1, &100)
+        .try_file_claim(&owner, &1, &100, &evidence(&ctx.env))
         .unwrap_err()
         .unwrap();
     assert_eq!(err, InsuranceError::CoverageExpired);
@@ -319,14 +324,16 @@ fn claim_is_capped_at_available_coverage() {
     let ctx = Ctx::new(RATE_BPS);
     let owner = ctx.buy(1, 1_000, YEAR);
 
-    let first = ctx.client().file_claim(&owner, &1, &1_500);
+    let first = ctx
+        .client()
+        .file_claim(&owner, &1, &1_500, &evidence(&ctx.env));
     assert_eq!(first, 1);
     assert_eq!(ctx.client().get_claim(&1).unwrap().requested, 1_000);
     assert_eq!(ctx.client().get_coverage(&1).unwrap().pending, 1_000);
 
     let err = ctx
         .client()
-        .try_file_claim(&owner, &1, &1)
+        .try_file_claim(&owner, &1, &1, &evidence(&ctx.env))
         .unwrap_err()
         .unwrap();
     assert_eq!(err, InsuranceError::CoverageExhausted);
@@ -339,7 +346,9 @@ fn approved_claim_pays_owner_and_reduces_remaining() {
     let owner = ctx.buy(1, 1_000, YEAR);
     let balance_before = ctx.token().balance(&owner);
 
-    let id = ctx.client().file_claim(&owner, &1, &600);
+    let id = ctx
+        .client()
+        .file_claim(&owner, &1, &600, &evidence(&ctx.env));
     let paid = ctx.client().process_claim(&ctx.admin, &id, &true);
 
     assert_eq!(paid, 600);
@@ -358,7 +367,9 @@ fn rejected_claim_releases_pending_amount() {
     let ctx = Ctx::new(RATE_BPS);
     let owner = ctx.buy(1, 1_000, YEAR);
 
-    let id = ctx.client().file_claim(&owner, &1, &600);
+    let id = ctx
+        .client()
+        .file_claim(&owner, &1, &600, &evidence(&ctx.env));
     let paid = ctx.client().process_claim(&ctx.admin, &id, &false);
 
     assert_eq!(paid, 0);
@@ -371,7 +382,8 @@ fn rejected_claim_releases_pending_amount() {
     assert_eq!(coverage.pending, 0);
 
     // The full limit is claimable again after a rejection.
-    ctx.client().file_claim(&owner, &1, &1_000);
+    ctx.client()
+        .file_claim(&owner, &1, &1_000, &evidence(&ctx.env));
 }
 
 #[test]
@@ -381,7 +393,9 @@ fn payout_is_capped_by_reserve_and_stays_payable() {
     let owner = ctx.buy(1, 1_000_000, YEAR);
     assert_eq!(ctx.client().get_reserve(), 50_000);
 
-    let id = ctx.client().file_claim(&owner, &1, &1_000_000);
+    let id = ctx
+        .client()
+        .file_claim(&owner, &1, &1_000_000, &evidence(&ctx.env));
     let paid = ctx.client().process_claim(&ctx.admin, &id, &true);
 
     assert_eq!(paid, 50_000);
@@ -395,7 +409,9 @@ fn payout_is_capped_by_reserve_and_stays_payable() {
 
     // The unpaid remainder is still claimable under the same coverage.
     ctx.fund(950_000);
-    let second = ctx.client().file_claim(&owner, &1, &950_000);
+    let second = ctx
+        .client()
+        .file_claim(&owner, &1, &950_000, &evidence(&ctx.env));
     assert_eq!(
         ctx.client().process_claim(&ctx.admin, &second, &true),
         950_000
@@ -407,7 +423,9 @@ fn payout_is_capped_by_reserve_and_stays_payable() {
 fn only_admin_can_process_claims() {
     let ctx = Ctx::new(RATE_BPS);
     let owner = ctx.buy(1, 1_000, YEAR);
-    let id = ctx.client().file_claim(&owner, &1, &100);
+    let id = ctx
+        .client()
+        .file_claim(&owner, &1, &100, &evidence(&ctx.env));
     let stranger = Address::generate(&ctx.env);
 
     let err = ctx
@@ -422,7 +440,9 @@ fn only_admin_can_process_claims() {
 fn processing_unknown_or_decided_claim_is_rejected() {
     let ctx = Ctx::new(RATE_BPS);
     let owner = ctx.buy(1, 1_000, YEAR);
-    let id = ctx.client().file_claim(&owner, &1, &100);
+    let id = ctx
+        .client()
+        .file_claim(&owner, &1, &100, &evidence(&ctx.env));
     ctx.client().process_claim(&ctx.admin, &id, &true);
 
     let err = ctx
@@ -449,7 +469,9 @@ fn claim_can_be_decided_up_to_and_including_its_deadline() {
     let ctx = Ctx::new(RATE_BPS);
     ctx.fund(10_000);
     let owner = ctx.buy(1, 1_000, YEAR);
-    let id = ctx.client().file_claim(&owner, &1, &100);
+    let id = ctx
+        .client()
+        .file_claim(&owner, &1, &100, &evidence(&ctx.env));
     assert_eq!(
         ctx.client().get_claim(&id).unwrap().decide_by,
         START + WINDOW
@@ -464,7 +486,9 @@ fn claim_cannot_be_decided_after_its_deadline() {
     let ctx = Ctx::new(RATE_BPS);
     ctx.fund(10_000);
     let owner = ctx.buy(1, 1_000, YEAR);
-    let id = ctx.client().file_claim(&owner, &1, &100);
+    let id = ctx
+        .client()
+        .file_claim(&owner, &1, &100, &evidence(&ctx.env));
 
     ctx.set_time(START + WINDOW + 1);
     let err = ctx
@@ -489,7 +513,9 @@ fn claim_cannot_be_decided_after_its_deadline() {
 fn expired_claim_cannot_be_closed_before_its_deadline() {
     let ctx = Ctx::new(RATE_BPS);
     let owner = ctx.buy(1, 1_000, YEAR);
-    let id = ctx.client().file_claim(&owner, &1, &100);
+    let id = ctx
+        .client()
+        .file_claim(&owner, &1, &100, &evidence(&ctx.env));
 
     ctx.set_time(START + WINDOW);
     let err = ctx
@@ -504,7 +530,9 @@ fn expired_claim_cannot_be_closed_before_its_deadline() {
 fn closing_expired_claim_releases_pending_amount() {
     let ctx = Ctx::new(RATE_BPS);
     let owner = ctx.buy(1, 1_000, YEAR);
-    let id = ctx.client().file_claim(&owner, &1, &1_000);
+    let id = ctx
+        .client()
+        .file_claim(&owner, &1, &1_000, &evidence(&ctx.env));
     assert_eq!(ctx.client().get_coverage(&1).unwrap().pending, 1_000);
 
     ctx.set_time(START + WINDOW + 1);
@@ -518,14 +546,17 @@ fn closing_expired_claim_releases_pending_amount() {
     assert_eq!(coverage.pending, 0);
     assert_eq!(coverage.remaining, 1_000);
     // The released amount can be claimed again.
-    ctx.client().file_claim(&owner, &1, &1_000);
+    ctx.client()
+        .file_claim(&owner, &1, &1_000, &evidence(&ctx.env));
 }
 
 #[test]
 fn only_admin_can_close_expired_claim() {
     let ctx = Ctx::new(RATE_BPS);
     let owner = ctx.buy(1, 1_000, YEAR);
-    let id = ctx.client().file_claim(&owner, &1, &100);
+    let id = ctx
+        .client()
+        .file_claim(&owner, &1, &100, &evidence(&ctx.env));
     ctx.set_time(START + WINDOW + 1);
     let stranger = Address::generate(&ctx.env);
 
@@ -542,9 +573,13 @@ fn decided_or_unknown_claim_cannot_be_closed() {
     let ctx = Ctx::new(RATE_BPS);
     ctx.fund(10_000);
     let owner = ctx.buy(1, 1_000, YEAR);
-    let decided = ctx.client().file_claim(&owner, &1, &100);
+    let decided = ctx
+        .client()
+        .file_claim(&owner, &1, &100, &evidence(&ctx.env));
     ctx.client().process_claim(&ctx.admin, &decided, &true);
-    let pending = ctx.client().file_claim(&owner, &1, &100);
+    let pending = ctx
+        .client()
+        .file_claim(&owner, &1, &100, &evidence(&ctx.env));
     ctx.set_time(START + WINDOW + 1);
 
     let err = ctx
@@ -570,7 +605,9 @@ fn renewal_is_possible_after_expired_claim_is_closed() {
     let ctx = Ctx::new(RATE_BPS);
     // Coverage runs 60 days, so it is still in force when the claim's window ends.
     let owner = ctx.buy(1, 1_000, 60 * 86_400);
-    let id = ctx.client().file_claim(&owner, &1, &500);
+    let id = ctx
+        .client()
+        .file_claim(&owner, &1, &500, &evidence(&ctx.env));
 
     ctx.set_time(START + WINDOW + 1);
     let err = ctx
@@ -588,4 +625,50 @@ fn renewal_is_possible_after_expired_claim_is_closed() {
     let coverage = ctx.client().get_coverage(&1).unwrap();
     assert_eq!(coverage.limit, 1_000);
     assert_eq!(coverage.pending, 0);
+}
+
+// ── claim evidence (#1104) ───────────────────────────────────────────────────
+
+#[test]
+fn claim_stores_evidence_reference() {
+    let ctx = Ctx::new(RATE_BPS);
+    let owner = ctx.buy(1, 1_000, YEAR);
+
+    let id = ctx
+        .client()
+        .file_claim(&owner, &1, &100, &evidence(&ctx.env));
+    let claim = ctx.client().get_claim(&id).unwrap();
+    assert_eq!(claim.evidence, evidence(&ctx.env));
+}
+
+#[test]
+fn claim_without_evidence_is_rejected() {
+    let ctx = Ctx::new(RATE_BPS);
+    let owner = ctx.buy(1, 1_000, YEAR);
+
+    let err = ctx
+        .client()
+        .try_file_claim(&owner, &1, &100, &String::from_str(&ctx.env, ""))
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, InsuranceError::MissingEvidence);
+    assert_eq!(ctx.client().get_coverage(&1).unwrap().pending, 0);
+}
+
+#[test]
+fn evidence_length_is_capped_at_maximum() {
+    let ctx = Ctx::new(RATE_BPS);
+    let owner = ctx.buy(1, 1_000, YEAR);
+
+    let at_limit = String::from_bytes(&ctx.env, &[b'a'; MAX_EVIDENCE_LEN as usize]);
+    let id = ctx.client().file_claim(&owner, &1, &100, &at_limit);
+    assert_eq!(ctx.client().get_claim(&id).unwrap().evidence, at_limit);
+
+    let too_long = String::from_bytes(&ctx.env, &[b'a'; MAX_EVIDENCE_LEN as usize + 1]);
+    let err = ctx
+        .client()
+        .try_file_claim(&owner, &1, &100, &too_long)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, InsuranceError::EvidenceTooLong);
 }

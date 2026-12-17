@@ -12,6 +12,9 @@
 //!   SECONDS_PER_YEAR)`, rounded up so a non-zero coverage never costs nothing.
 //! * Each coverage tracks `remaining` (still payable) and `pending` (claimed but
 //!   not yet decided). A new claim may not exceed `remaining - pending`.
+//! * Every claim carries an evidence reference (a URI or content hash, at most
+//!   `MAX_EVIDENCE_LEN` bytes) so the admin can locate the material to review.
+//!   It is stored on the claim and emitted in the claim event.
 //! * Claims must be filed while coverage is in force. A payout is capped by
 //!   the reserve, so a claim can be partially paid. The unpaid part stays
 //!   payable under the same coverage until it expires.
@@ -26,8 +29,12 @@
 
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short, token,
-    Address, Env,
+    Address, Env, String,
 };
+
+/// Longest evidence reference accepted with a claim, in bytes. Evidence is a
+/// URI or a content hash that points at off-chain material, so it is short.
+pub const MAX_EVIDENCE_LEN: u32 = 256;
 
 /// Approximate ledger-independent year used for pro-rata premiums.
 const SECONDS_PER_YEAR: i128 = 365 * 86_400;
@@ -94,6 +101,8 @@ pub struct Claim {
     pub filed_at: u64,
     /// Last timestamp at which the admin may approve or reject this claim.
     pub decide_by: u64,
+    /// Reference to the loss evidence, such as a URI or a content hash.
+    pub evidence: String,
 }
 
 #[contracterror]
@@ -115,6 +124,8 @@ pub enum InsuranceError {
     NotAdmin = 13,
     DecisionWindowClosed = 14,
     DecisionWindowOpen = 15,
+    MissingEvidence = 16,
+    EvidenceTooLong = 17,
 }
 
 #[contract]
@@ -241,10 +252,17 @@ impl InsurancePool {
         owner: Address,
         vault_id: u64,
         loss_amount: i128,
+        evidence: String,
     ) -> Result<u64, InsuranceError> {
         owner.require_auth();
         if loss_amount <= 0 {
             return Err(InsuranceError::InvalidAmount);
+        }
+        if evidence.is_empty() {
+            return Err(InsuranceError::MissingEvidence);
+        }
+        if evidence.len() > MAX_EVIDENCE_LEN {
+            return Err(InsuranceError::EvidenceTooLong);
         }
         let mut coverage =
             Self::read_coverage(&env, vault_id).ok_or(InsuranceError::CoverageNotFound)?;
@@ -274,11 +292,14 @@ impl InsurancePool {
             status: ClaimStatus::Pending,
             filed_at: now,
             decide_by: now.saturating_add(CLAIM_DECISION_WINDOW_SECS),
+            evidence: evidence.clone(),
         };
         Self::write_claim(&env, id, &claim);
 
-        env.events()
-            .publish((symbol_short!("ins_clm"), id), (vault_id, requested));
+        env.events().publish(
+            (symbol_short!("ins_clm"), id),
+            (vault_id, requested, evidence),
+        );
         Ok(id)
     }
 
