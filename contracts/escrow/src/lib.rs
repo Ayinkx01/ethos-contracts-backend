@@ -23,7 +23,10 @@
 //! re-parses the stored blob and enforces every condition on-chain before
 //! releasing credentials.
 
-use soroban_sdk::{contract, contractimpl, contracttype, symbol_short, Address, Bytes, Env, Symbol, Vec};
+use soroban_sdk::xdr::{FromXdr, ToXdr};
+use soroban_sdk::{
+    contract, contractimpl, contracttype, symbol_short, Address, Bytes, Env, Symbol, Vec,
+};
 
 const CONDITIONS_VERSION: u8 = 1;
 const TAG_EXPIRY: u8 = 1;
@@ -38,7 +41,8 @@ pub enum EscrowCondition {
     Expiry(u64),
     /// Release is only allowed at or after this unix timestamp.
     MinTime(u64),
-    /// Release requires this address to have authorized the call.
+    /// Release requires this address to be listed as a signer and to have
+    /// authorized the release call.
     RequiredSigner(Address),
 }
 
@@ -99,9 +103,10 @@ pub fn parse_conditions(env: &Env, conditions: &Bytes) -> Vec<EscrowCondition> {
                 parsed.push_back(EscrowCondition::MinTime(t));
             }
             TAG_REQUIRED_SIGNER => {
-                let signer = Address::from_xdr(env, &conditions.slice(offset..conditions.len()));
+                let signer = Address::from_xdr(env, &conditions.slice(offset..conditions.len()))
+                    .expect("malformed escrow condition address");
                 // Address XDR length is variable; recompute the consumed bytes.
-                let consumed = signer.to_xdr(env).len();
+                let consumed = signer.clone().to_xdr(env).len();
                 offset += consumed;
                 parsed.push_back(EscrowCondition::RequiredSigner(signer));
             }
@@ -115,6 +120,10 @@ pub fn parse_conditions(env: &Env, conditions: &Bytes) -> Vec<EscrowCondition> {
 
 /// Evaluate every condition on-chain. Panics with a descriptive message when
 /// any condition is not satisfied.
+///
+/// A `RequiredSigner` condition is met only when the address appears in
+/// `signers` and that address authorizes the current invocation via
+/// `require_auth()`. Listing an address in `signers` alone is not enough.
 pub fn evaluate_conditions(env: &Env, conditions: &Bytes, signers: &Vec<Address>) {
     let parsed = parse_conditions(env, conditions);
     let now = env.ledger().timestamp();
@@ -142,6 +151,9 @@ pub fn evaluate_conditions(env: &Env, conditions: &Bytes, signers: &Vec<Address>
                 if !found {
                     panic!("escrow condition failed: missing required signer");
                 }
+                // Listing the address is not proof it approved. It must also
+                // authorize this invocation.
+                required.require_auth();
             }
         }
     }
@@ -165,7 +177,9 @@ impl EscrowContract {
             conditions,
             released: false,
         };
-        env.storage().persistent().set(&escrow_key(&env, sbt_id), &record);
+        env.storage()
+            .persistent()
+            .set(&escrow_key(&env, sbt_id), &record);
     }
 
     /// Release credentials for `sbt_id`. Every stored condition is evaluated
@@ -193,12 +207,13 @@ impl EscrowContract {
 #[cfg(test)]
 mod test {
     use super::*;
-    use soroban_sdk::testutils::{Address as _, Ledger};
+    use soroban_sdk::testutils::{Address as _, Ledger, MockAuth, MockAuthInvoke};
+    use soroban_sdk::IntoVal;
 
     fn encode(env: &Env, conditions: &[EscrowCondition]) -> Bytes {
         let mut bytes = Bytes::new(env);
         bytes.push_back(CONDITIONS_VERSION);
-        let mut count: u64 = conditions.len() as u64;
+        let count: u64 = conditions.len() as u64;
         let mut i = 0;
         while i < 8 {
             bytes.push_back(((count >> (56 - i * 8)) & 0xff) as u8);
@@ -271,10 +286,13 @@ mod test {
 
     #[test]
     fn required_signer_condition_enforced() {
+        // Listing a signer that is not the required address must fail. The
+        // positive path needs a contract invocation for `require_auth`; it is
+        // covered by `required_signer_must_authorize_release`.
         let env = Env::default();
         let required = Address::generate(&env);
         let other = Address::generate(&env);
-        let conditions = encode(&env, &[EscrowCondition::RequiredSigner(required.clone())]);
+        let conditions = encode(&env, &[EscrowCondition::RequiredSigner(required)]);
 
         let mut signers: Vec<Address> = Vec::new(&env);
         signers.push_back(other);
@@ -282,10 +300,58 @@ mod test {
             evaluate_conditions(&env, &conditions, &signers);
         }));
         assert!(result.is_err());
+    }
 
-        let mut ok_signers: Vec<Address> = Vec::new(&env);
-        ok_signers.push_back(required);
-        evaluate_conditions(&env, &conditions, &ok_signers);
+    /// #1083: listing the required signer is not enough; that address must
+    /// also authorize the release.
+    #[test]
+    fn required_signer_must_authorize_release() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let agent = Address::generate(&env);
+        let required = Address::generate(&env);
+        let escrow_id = env.register_contract(None, EscrowContract);
+        let client = EscrowContractClient::new(&env, &escrow_id);
+        let conditions = encode(&env, &[EscrowCondition::RequiredSigner(required.clone())]);
+        client.escrow_sbt(&1, &agent, &conditions);
+
+        let mut signers: Vec<Address> = Vec::new(&env);
+        signers.push_back(required.clone());
+
+        // Only the escrow agent authorizes. The listed signer has not.
+        env.mock_auths(&[MockAuth {
+            address: &agent,
+            invoke: &MockAuthInvoke {
+                contract: &escrow_id,
+                fn_name: "atomic_release_credentials",
+                args: (1u64, signers.clone()).into_val(&env),
+                sub_invokes: &[],
+            },
+        }]);
+        assert!(client.try_atomic_release_credentials(&1, &signers).is_err());
+
+        // With the required signer's authorization as well, release succeeds.
+        env.mock_auths(&[
+            MockAuth {
+                address: &agent,
+                invoke: &MockAuthInvoke {
+                    contract: &escrow_id,
+                    fn_name: "atomic_release_credentials",
+                    args: (1u64, signers.clone()).into_val(&env),
+                    sub_invokes: &[],
+                },
+            },
+            MockAuth {
+                address: &required,
+                invoke: &MockAuthInvoke {
+                    contract: &escrow_id,
+                    fn_name: "atomic_release_credentials",
+                    args: (1u64, signers.clone()).into_val(&env),
+                    sub_invokes: &[],
+                },
+            },
+        ]);
+        client.atomic_release_credentials(&1, &signers);
     }
 
     #[test]
@@ -299,10 +365,7 @@ mod test {
         client.escrow_sbt(&1, &agent, &conditions);
 
         let signers: Vec<Address> = Vec::new(&env);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            client.atomic_release_credentials(&1, &signers);
-        }));
-        assert!(result.is_err());
+        assert!(client.try_atomic_release_credentials(&1, &signers).is_err());
 
         env.ledger().set_timestamp(250);
         client.atomic_release_credentials(&1, &signers);

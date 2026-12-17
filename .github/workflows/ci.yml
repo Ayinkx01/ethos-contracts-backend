@@ -98,6 +98,12 @@ jobs:
           TTL_VAULT_WASM_PATH: target/wasm32-unknown-unknown/release/ttl_vault.wasm
         run: cargo test --package ttl-vault upgrade_simulation_tests::successful_wasm_upgrade_preserves_initialized_state -- --ignored
 
+      # Escrow authorization, overwrite protection, SBT ownership and TTL
+      # rules (#1083–#1086). The crate is not a ttl-vault dependency, so it
+      # needs its own test run.
+      - name: Run escrow tests
+        run: cargo test --package escrow
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
