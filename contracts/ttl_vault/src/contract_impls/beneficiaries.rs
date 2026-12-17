@@ -231,6 +231,16 @@ impl TtlVaultContract {
             return Err(ContractError::InvalidBeneficiary);
         }
 
+        // A non-empty list must still total 10,000 bps after removal, otherwise
+        // the stored shares would not describe the split applied at release.
+        // An empty list is allowed: it falls back to the single-beneficiary path.
+        if !new_beneficiaries.is_empty() {
+            let remaining_bps: u32 = new_beneficiaries.iter().map(|e| e.bps).sum();
+            if remaining_bps != 10_000 {
+                return Err(ContractError::InvalidBps);
+            }
+        }
+
         vault.beneficiaries = new_beneficiaries;
         Self::save_vault(&env, vault_id, &vault);
         env.storage()

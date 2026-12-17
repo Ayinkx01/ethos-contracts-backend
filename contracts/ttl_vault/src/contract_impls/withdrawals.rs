@@ -790,6 +790,13 @@ impl TtlVaultContract {
             if beneficiary_status == BeneficiaryStatus::Declined {
                 panic_with_error!(&env, ContractError::InvalidBeneficiary);
             }
+        } else {
+            // Multi-beneficiary split: the shares must cover the whole release.
+            // Otherwise the remainder would silently go to the last entry.
+            let total_bps: u32 = vault.beneficiaries.iter().map(|e| e.bps).sum();
+            if total_bps != 10_000 {
+                panic_with_error!(&env, ContractError::InvalidBps);
+            }
         }
 
         // Check beneficiary conditional acceptance threshold - Issue #503
