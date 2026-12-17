@@ -165,33 +165,37 @@ impl TtlVaultContract {
         }
         req.approved_contacts.push_back(caller.clone());
 
-        // --- Prepare phase: build the exact state to be committed. ---
-        let threshold_reached = req.approved_contacts.len() >= req.required_contacts;
-        let pk_key = DataKey::VaultPasskeys(vault_id);
-        let mut passkeys: Vec<PasskeyHash> = if threshold_reached {
-            env.storage()
-                .persistent()
-                .get(&pk_key)
-                .unwrap_or_else(|| Vec::new(&env))
-        } else {
-            Vec::new(&env)
-        };
-        if threshold_reached {
-            passkeys.push_back(PasskeyHash {
-                hash: req.new_passkey_hash.clone(),
-                added_at: env.ledger().timestamp(),
-                biometric_hash: None,
-            });
-        }
-
         // --- Commit phase: single point of mutation. ---
+        let threshold_reached = req.approved_contacts.len() >= req.required_contacts;
         if threshold_reached {
-            env.storage().persistent().set(&pk_key, &passkeys);
+            // Issue #1049: reaching the threshold does not activate the new passkey.
+            // It starts a timelock, during which the owner can cancel the recovery
+            // (see `cancel_passkey_recovery`). `finalize_passkey_recovery` activates it.
+            let vault = Self::load_vault(&env, vault_id);
+            let delay = env
+                .storage()
+                .persistent()
+                .get::<DataKey, u64>(&DataKey::RecoveryTimelock(vault_id))
+                .unwrap_or(DEFAULT_PASSKEY_RECOVERY_TIMELOCK_SECONDS);
+            let activates_at = env.ledger().timestamp() + delay;
+            let pending = PendingPasskeyRecovery {
+                new_passkey_hash: req.new_passkey_hash.clone(),
+                activates_at,
+            };
+            let pending_key = DataKey::PendingPasskeyRecovery(vault_id);
+            env.storage().persistent().set(&pending_key, &pending);
+            env.storage().persistent().extend_ttl(
+                &pending_key,
+                VAULT_TTL_THRESHOLD,
+                vault_ttl_ledgers(vault.check_in_interval as u64),
+            );
             env.storage()
                 .persistent()
                 .remove(&DataKey::PasskeyRecoveryRequest(vault_id));
-            env.events()
-                .publish((PASSKEY_RECOVERED_TOPIC, vault_id), req.new_passkey_hash);
+            env.events().publish(
+                (PASSKEY_RECOVERY_PENDING_TOPIC, vault_id),
+                (req.new_passkey_hash, activates_at),
+            );
         } else {
             env.storage()
                 .persistent()
@@ -218,15 +222,92 @@ impl TtlVaultContract {
         if caller != vault.owner {
             return Err(ContractError::NotOwner);
         }
-        let req: PasskeyRecoveryRequest = env
+        // Cancels whatever recovery is in flight: a request still collecting approvals,
+        // and/or a recovered passkey waiting out its timelock (Issue #1049).
+        let pending: Option<PendingPasskeyRecovery> = env
             .storage()
             .persistent()
-            .get(&DataKey::PasskeyRecoveryRequest(vault_id))
-            .ok_or(ContractError::RecoveryRequestNotFound)?;
+            .get(&DataKey::PendingPasskeyRecovery(vault_id));
+        let request: Option<PasskeyRecoveryRequest> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PasskeyRecoveryRequest(vault_id));
+        let rejected_hash = match (pending, request) {
+            (Some(p), _) => p.new_passkey_hash,
+            (None, Some(r)) => r.new_passkey_hash,
+            (None, None) => return Err(ContractError::RecoveryRequestNotFound),
+        };
         Self::clear_passkey_recovery(&env, vault_id);
+        env.storage()
+            .persistent()
+            .remove(&DataKey::PendingPasskeyRecovery(vault_id));
+        env.events()
+            .publish((PASSKEY_RECOVERY_CANCELLED_TOPIC, vault_id), rejected_hash);
+        Ok(())
+    }
+
+    /// Issue #1049: sets how long a recovered passkey waits, after its approval
+    /// threshold is reached, before it is activated. Owner-only; must be between
+    /// 1 hour and 30 days.
+    ///
+    /// # Errors
+    /// * `ContractError::NotOwner` - If caller is not the vault owner
+    /// * `ContractError::InvalidAmount` - If the delay is outside the allowed range
+    pub fn set_recovery_timelock(
+        env: Env,
+        vault_id: u64,
+        caller: Address,
+        delay_seconds: u64,
+    ) -> Result<(), ContractError> {
+        caller.require_auth();
+        let vault = Self::load_vault(&env, vault_id);
+        if caller != vault.owner {
+            return Err(ContractError::NotOwner);
+        }
+        if !(MIN_PASSKEY_RECOVERY_TIMELOCK_SECONDS..=MAX_PASSKEY_RECOVERY_TIMELOCK_SECONDS)
+            .contains(&delay_seconds)
+        {
+            return Err(ContractError::InvalidAmount);
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::RecoveryTimelock(vault_id), &delay_seconds);
+        Ok(())
+    }
+
+    /// Issue #1049: activates a recovered passkey once its timelock has elapsed.
+    /// Permissionless: the timelock, not the caller, gates activation.
+    ///
+    /// # Errors
+    /// * `ContractError::RecoveryRequestNotFound` - If no recovery is awaiting activation
+    /// * `ContractError::RecoveryTimelockActive` - If the timelock has not elapsed yet
+    pub fn finalize_passkey_recovery(env: Env, vault_id: u64) -> Result<(), ContractError> {
+        let pending_key = DataKey::PendingPasskeyRecovery(vault_id);
+        let pending: PendingPasskeyRecovery = env
+            .storage()
+            .persistent()
+            .get(&pending_key)
+            .ok_or(ContractError::RecoveryRequestNotFound)?;
+        let now = env.ledger().timestamp();
+        if now < pending.activates_at {
+            return Err(ContractError::RecoveryTimelockActive);
+        }
+        let pk_key = DataKey::VaultPasskeys(vault_id);
+        let mut passkeys: Vec<PasskeyHash> = env
+            .storage()
+            .persistent()
+            .get(&pk_key)
+            .unwrap_or_else(|| Vec::new(&env));
+        passkeys.push_back(PasskeyHash {
+            hash: pending.new_passkey_hash.clone(),
+            added_at: now,
+            biometric_hash: None,
+        });
+        env.storage().persistent().set(&pk_key, &passkeys);
+        env.storage().persistent().remove(&pending_key);
         env.events().publish(
-            (PASSKEY_RECOVERY_CANCELLED_TOPIC, vault_id),
-            req.new_passkey_hash,
+            (PASSKEY_RECOVERED_TOPIC, vault_id),
+            pending.new_passkey_hash,
         );
         Ok(())
     }
