@@ -223,3 +223,42 @@ fn finalize_twice_is_rejected_and_does_not_pay_again() {
     );
     assert_eq!(balance(&f, &f.owner), owner_after_first);
 }
+
+// ── Issue #1066: bound desired_allocation_bps ───────────────────────────────
+
+#[test]
+fn allocation_bps_rejects_zero_and_above_10000() {
+    let f = setup_escrow_auction(0);
+    set_time_in_auction(&f);
+    let bidder = Address::generate(&f.env);
+    fund(&f, &bidder, 1_000_000);
+
+    let zero = f
+        .client
+        .try_place_auction_bid(&f.vault_id, &bidder, &100_000i128, &0u32);
+    assert_eq!(zero.unwrap_err().unwrap(), ContractError::InvalidBps);
+
+    let above = f
+        .client
+        .try_place_auction_bid(&f.vault_id, &bidder, &100_000i128, &10_001u32);
+    assert_eq!(above.unwrap_err().unwrap(), ContractError::InvalidBps);
+
+    // Rejected bids must not move funds or leave a record.
+    assert_eq!(balance(&f, &bidder), 1_000_000);
+    assert_eq!(f.client.get_beneficiary_auction_bids(&f.vault_id).len(), 0);
+}
+
+#[test]
+fn allocation_bps_accepts_boundary_values_1_and_10000() {
+    let f = setup_escrow_auction(0);
+    set_time_in_auction(&f);
+    let bidder = Address::generate(&f.env);
+    fund(&f, &bidder, 1_000_000);
+
+    f.client
+        .place_auction_bid(&f.vault_id, &bidder, &100_000i128, &1u32);
+    f.client
+        .place_auction_bid(&f.vault_id, &bidder, &200_000i128, &10_000u32);
+
+    assert_eq!(f.client.get_beneficiary_auction_bids(&f.vault_id).len(), 2);
+}

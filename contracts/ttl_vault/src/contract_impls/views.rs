@@ -958,6 +958,11 @@ impl TtlVaultContract {
             return Err(ContractError::InvalidAmount);
         }
 
+        // A desired allocation must be a non-zero share of the whole vault.
+        if desired_allocation_bps == 0 || desired_allocation_bps > 10_000 {
+            return Err(ContractError::InvalidBps);
+        }
+
         // Escrow the bid up front so that a winner can be charged and losing
         // bidders can be refunded at finalization. A bid the bidder cannot
         // fund fails the transfer and reverts the whole call.
