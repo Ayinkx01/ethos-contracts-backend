@@ -66,11 +66,18 @@ pub fn place_auction_bid(
 - `bid_amount` must be >= `minimum_bid`
 - `desired_allocation_bps` must be 1-10000
 - Same bidder can place multiple bids (each recorded separately)
+- Bidder must not be the vault owner (Issue #1069)
+- Bidder must pass AML compliance (Issue #1069)
+- If the vault already has the maximum of 20 beneficiaries, a bidder not already in the split is rejected (Issue #1069)
 
 **Errors:**
 - `AuctionNotFound` - No auction for this vault
 - `AuctionEnded` - Auction window has closed
 - `InvalidAmount` - Bid is below minimum_bid
+- `VaultNotFound` - Vault does not exist
+- `InvalidBeneficiary` - Bidder is the vault owner
+- `AmlFlaggedAddress` - Bidder failed AML compliance
+- `BeneficiaryCapacityExceeded` - Vault beneficiary list is full
 - (Implicit: bidder doesn't authorize = auth failure)
 
 ### `finalize_beneficiary_auction`
@@ -87,13 +94,18 @@ pub fn finalize_beneficiary_auction(env: Env, vault_id: u64) -> Result<(), Contr
 - Can only be called once per auction; a second call returns `AuctionAlreadyFinalized` and changes nothing
 
 **Behavior:**
-- If bids exist: Highest bidder (by `bid_amount`) becomes the winner
-- If no bids: Auction finalizes with no winner
+- If bids exist: Highest bidder (by `bid_amount`) becomes the winner. Equal bids are settled in favour of the earliest bid (Issue #1067)
+- If bids exist: the winner's `total_allocation_bps` is applied to the vault's beneficiary split (Issue #1069), as described under *Applying the Winner to Allocations*
+- If no bids: Auction finalizes with no winner and the split is unchanged
 - Sets auction `finalized = true` and stores winner address
+- All checks run before any write, so a failed finalization changes nothing
 
 **Errors:**
 - `AuctionNotFound` - No auction for this vault
 - `AuctionNotEnded` - Auction window is still open
+- `AuctionAlreadyFinalized` - The auction was already finalized (Issue #1068)
+- `AlreadyReleased` - The vault is no longer `Locked`, so its split cannot change (Issue #1069)
+- `BeneficiaryCapacityExceeded` - Applying the winner would exceed the 20-beneficiary limit
 - `AuctionAlreadyFinalized` - The auction was already finalized
 
 ### `get_beneficiary_auction`
@@ -231,6 +243,21 @@ pub struct BeneficiaryAuctionBid {
 | `auc_crt` | `(auction_id, start_time, end_time)` | Auction is created |
 | `auc_bid` | `(bidder, bid_amount)` | Bid is placed |
 | `auc_fin` | `(winner_address)` | Auction is finalized |
+| `set_bens` | `(beneficiary_split)` | Finalization changes the vault's beneficiary split (winner exists) |
+
+## Applying the Winner to Allocations
+
+When a bid wins, the winner receives `total_allocation_bps` of the vault. Existing beneficiaries keep their proportional share of the remainder:
+
+1. A vault with no explicit split is treated as 100% to its primary `beneficiary`.
+2. Each existing entry's `bps` is scaled by `(10_000 - total_allocation_bps) / 10_000`, rounded down.
+3. The rounding remainder goes to the winner, so the split always sums to exactly 10,000 bps.
+4. If the winner is already in the split, their share is merged into their existing entry.
+5. Entries that scale to 0 bps are removed. The result must fit in `MAX_BENEFICIARIES` (20).
+
+Example: split `3333 / 3333 / 3334`, auction allocation `1000`. Scaled shares are `2999 / 2999 / 3000` (8,998 total), so the winner receives `1000 + 2 = 1002`.
+
+The update is atomic with finalization. It only applies while the vault is `Locked`. Once the vault is released, the auction can no longer be finalized.
 
 ## Winner Selection Algorithm
 
@@ -308,7 +335,8 @@ let winner_idx = bids.iter().min_by_key(|bid| bid.bid_amount);
 ## Limitations
 
 - Single auction per vault (must finalize before creating new one)
-- No automatic winner distribution (winner must claim separately via vesting)
+- Allocation changes update the split only; payouts still follow the usual release and claim flow
+- Auction bid cap is configured separately (see Bid cap below)
 - No auction cancellation mid-stream
 - No bid cancellation or modification
 - No proxy bidding or automated increments
@@ -318,6 +346,8 @@ let winner_idx = bids.iter().min_by_key(|bid| bid.bid_amount);
 
 After auction finalization, the vault owner can:
 
+The winner's allocation is applied automatically at finalization. The owner does not need to set the winner's split by hand. To give the winner a custom vesting schedule, the owner can still do this:
+
 1. Set the winner as a new beneficiary with custom vesting:
    ```rust
    client.set_beneficiary_vesting(
@@ -326,7 +356,7 @@ After auction finalization, the vault owner can:
    );
    ```
 
-2. Combine with main beneficiary in multi-beneficiary splits:
+2. Adjust the split manually if a different arrangement is needed:
    ```rust
    client.set_beneficiaries(&vault_id, &owner, &vec![
        BeneficiaryEntry { address: winner, bps: 5000, ... },

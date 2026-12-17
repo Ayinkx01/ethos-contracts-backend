@@ -425,3 +425,218 @@ fn test_auction_empty_finalize_is_also_one_shot() {
         .unwrap();
     assert_eq!(err, ContractError::AuctionAlreadyFinalized);
 }
+
+// ========== Issue #1069: the auction winner is applied to beneficiary allocations ==========
+
+fn bps_of(vault: &Vault, who: &Address) -> Option<u32> {
+    vault
+        .beneficiaries
+        .iter()
+        .find(|e| e.address == *who)
+        .map(|e| e.bps)
+}
+
+fn total_bps(vault: &Vault) -> u32 {
+    vault.beneficiaries.iter().map(|e| e.bps).sum()
+}
+
+#[test]
+fn test_auction_winner_takes_share_from_primary_beneficiary() {
+    let (env, owner, primary, vault_id, client) = setup_auction();
+
+    let now = env.ledger().timestamp() as u64;
+    let start = now + 100;
+    let end = start + 604_800u64;
+
+    client.create_beneficiary_auction(&vault_id, &owner, &start, &end, &3_000u32, &100_000i128);
+
+    env.ledger().set_timestamp((start + 10) as u64);
+    let winner = Address::generate(&env);
+    client.place_auction_bid(&vault_id, &winner, &500_000i128, &3_000u32);
+
+    env.ledger().set_timestamp((end + 1) as u64);
+    client.finalize_beneficiary_auction(&vault_id);
+
+    let vault = client.get_vault(&vault_id).unwrap();
+    assert_eq!(bps_of(&vault, &winner), Some(3_000));
+    assert_eq!(bps_of(&vault, &primary), Some(7_000));
+    assert_eq!(total_bps(&vault), 10_000);
+}
+
+#[test]
+fn test_auction_winner_scales_existing_split_and_gives_rounding_to_winner() {
+    let (env, owner, _, vault_id, client) = setup_auction();
+
+    let a = Address::generate(&env);
+    let b = Address::generate(&env);
+    let c = Address::generate(&env);
+    client.set_beneficiaries(
+        &vault_id,
+        &owner,
+        &vec![
+            &env,
+            BeneficiaryEntry {
+                address: a.clone(),
+                bps: 3_333,
+                minimum_threshold: 0,
+            },
+            BeneficiaryEntry {
+                address: b.clone(),
+                bps: 3_333,
+                minimum_threshold: 0,
+            },
+            BeneficiaryEntry {
+                address: c.clone(),
+                bps: 3_334,
+                minimum_threshold: 0,
+            },
+        ],
+    );
+
+    let now = env.ledger().timestamp() as u64;
+    let start = now + 100;
+    let end = start + 604_800u64;
+    client.create_beneficiary_auction(&vault_id, &owner, &start, &end, &1_000u32, &100_000i128);
+
+    env.ledger().set_timestamp((start + 10) as u64);
+    let winner = Address::generate(&env);
+    client.place_auction_bid(&vault_id, &winner, &500_000i128, &1_000u32);
+
+    env.ledger().set_timestamp((end + 1) as u64);
+    client.finalize_beneficiary_auction(&vault_id);
+
+    // Retained 9_000 bps split by floor: 2_999 + 2_999 + 3_000 = 8_998, so the
+    // 2 bps of rounding dust join the winner's 1_000 bps.
+    let vault = client.get_vault(&vault_id).unwrap();
+    assert_eq!(bps_of(&vault, &a), Some(2_999));
+    assert_eq!(bps_of(&vault, &b), Some(2_999));
+    assert_eq!(bps_of(&vault, &c), Some(3_000));
+    assert_eq!(bps_of(&vault, &winner), Some(1_002));
+    assert_eq!(total_bps(&vault), 10_000);
+    assert_eq!(vault.beneficiaries.len(), 4);
+}
+
+#[test]
+fn test_auction_winner_already_beneficiary_is_merged() {
+    let (env, owner, _, vault_id, client) = setup_auction();
+
+    let winner = Address::generate(&env);
+    let other = Address::generate(&env);
+    client.set_beneficiaries(
+        &vault_id,
+        &owner,
+        &vec![
+            &env,
+            BeneficiaryEntry {
+                address: winner.clone(),
+                bps: 5_000,
+                minimum_threshold: 0,
+            },
+            BeneficiaryEntry {
+                address: other.clone(),
+                bps: 5_000,
+                minimum_threshold: 0,
+            },
+        ],
+    );
+
+    let now = env.ledger().timestamp() as u64;
+    let start = now + 100;
+    let end = start + 604_800u64;
+    client.create_beneficiary_auction(&vault_id, &owner, &start, &end, &2_000u32, &100_000i128);
+
+    env.ledger().set_timestamp((start + 10) as u64);
+    client.place_auction_bid(&vault_id, &winner, &500_000i128, &2_000u32);
+
+    env.ledger().set_timestamp((end + 1) as u64);
+    client.finalize_beneficiary_auction(&vault_id);
+
+    let vault = client.get_vault(&vault_id).unwrap();
+    assert_eq!(vault.beneficiaries.len(), 2);
+    assert_eq!(bps_of(&vault, &winner), Some(6_000)); // 4_000 retained + 2_000 won
+    assert_eq!(bps_of(&vault, &other), Some(4_000));
+    assert_eq!(total_bps(&vault), 10_000);
+}
+
+#[test]
+fn test_auction_full_allocation_replaces_split() {
+    let (env, owner, primary, vault_id, client) = setup_auction();
+
+    let now = env.ledger().timestamp() as u64;
+    let start = now + 100;
+    let end = start + 604_800u64;
+    client.create_beneficiary_auction(&vault_id, &owner, &start, &end, &10_000u32, &100_000i128);
+
+    env.ledger().set_timestamp((start + 10) as u64);
+    let winner = Address::generate(&env);
+    client.place_auction_bid(&vault_id, &winner, &500_000i128, &10_000u32);
+
+    env.ledger().set_timestamp((end + 1) as u64);
+    client.finalize_beneficiary_auction(&vault_id);
+
+    let vault = client.get_vault(&vault_id).unwrap();
+    assert_eq!(vault.beneficiaries.len(), 1);
+    assert_eq!(bps_of(&vault, &winner), Some(10_000));
+    assert_eq!(bps_of(&vault, &primary), None);
+}
+
+#[test]
+fn test_auction_without_bids_leaves_split_unchanged() {
+    let (env, owner, _, vault_id, client) = setup_auction();
+
+    let now = env.ledger().timestamp() as u64;
+    let start = now + 100;
+    let end = start + 604_800u64;
+    client.create_beneficiary_auction(&vault_id, &owner, &start, &end, &5_000u32, &100_000i128);
+
+    env.ledger().set_timestamp((end + 1) as u64);
+    client.finalize_beneficiary_auction(&vault_id);
+
+    let vault = client.get_vault(&vault_id).unwrap();
+    assert!(vault.beneficiaries.is_empty());
+}
+
+#[test]
+fn test_auction_owner_bid_is_rejected() {
+    let (env, owner, _, vault_id, client) = setup_auction();
+
+    let now = env.ledger().timestamp() as u64;
+    let start = now + 100;
+    let end = start + 604_800u64;
+    client.create_beneficiary_auction(&vault_id, &owner, &start, &end, &5_000u32, &100_000i128);
+
+    env.ledger().set_timestamp((start + 10) as u64);
+    let err = client
+        .try_place_auction_bid(&vault_id, &owner, &500_000i128, &5_000u32)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::InvalidBeneficiary);
+}
+
+#[test]
+fn test_auction_finalize_after_release_is_rejected() {
+    let (env, owner, _, vault_id, client) = setup_auction();
+
+    let now = env.ledger().timestamp() as u64;
+    let start = now + 100;
+    let end = start + 604_800u64;
+    client.create_beneficiary_auction(&vault_id, &owner, &start, &end, &3_000u32, &100_000i128);
+
+    env.ledger().set_timestamp((start + 10) as u64);
+    let winner = Address::generate(&env);
+    client.place_auction_bid(&vault_id, &winner, &500_000i128, &3_000u32);
+
+    // Release the vault (expiry) before the auction is finalised.
+    env.ledger().set_timestamp((end + 1) as u64);
+    client.trigger_release(&vault_id);
+
+    let err = client
+        .try_finalize_beneficiary_auction(&vault_id)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::AlreadyReleased);
+
+    let auction = client.get_beneficiary_auction(&vault_id).unwrap();
+    assert!(!auction.finalized);
+    assert_eq!(auction.winner, None);
+}

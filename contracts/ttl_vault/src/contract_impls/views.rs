@@ -958,6 +958,20 @@ impl TtlVaultContract {
             return Err(ContractError::InvalidAmount);
         }
 
+        // Issue #1069: a winning bid is written into the vault's beneficiary split at
+        // finalisation, so the bidder must already be an eligible beneficiary.
+        let vault = Self::try_load_vault(&env, vault_id).ok_or(ContractError::VaultNotFound)?;
+        if bidder == vault.owner {
+            return Err(ContractError::InvalidBeneficiary);
+        }
+        if !aml::check_compliance(&env, &bidder) {
+            return Err(ContractError::AmlFlaggedAddress);
+        }
+        let already_listed = vault.beneficiaries.iter().any(|e| e.address == bidder);
+        if !already_listed && vault.beneficiaries.len() >= MAX_BENEFICIARIES {
+            return Err(ContractError::BeneficiaryCapacityExceeded);
+        }
+
         let bid = BeneficiaryAuctionBid {
             auction_id: auction.auction_id,
             bidder: bidder.clone(),
@@ -1038,6 +1052,20 @@ impl TtlVaultContract {
             }
         }
         let winner = leading.ok_or(ContractError::AuctionNotFound)?.bidder;
+
+        // Issue #1069: the winning allocation takes effect on the vault's split.
+        // The new split is fully computed (and validated) before any write, so a
+        // failure leaves both the vault and the auction untouched.
+        let mut vault = Self::try_load_vault(&env, vault_id).ok_or(ContractError::VaultNotFound)?;
+        if vault.status != ReleaseStatus::Locked {
+            return Err(ContractError::AlreadyReleased);
+        }
+        let split =
+            Self::apply_auction_allocation(&env, &vault, &winner, auction.total_allocation_bps)?;
+
+        vault.beneficiaries = split.clone();
+        Self::save_vault(&env, vault_id, &vault);
+
         auction.winner = Some(winner.clone());
         auction.finalized = true;
 
@@ -1051,8 +1079,81 @@ impl TtlVaultContract {
         );
 
         env.events()
+            .publish((SET_BENEFICIARIES_TOPIC, vault_id), split);
+        env.events()
             .publish((AUCTION_FINALIZED_TOPIC, vault_id), winner);
         Ok(())
+    }
+
+    /// Computes a vault's beneficiary split after a beneficiary auction is won - Issue #1069.
+    ///
+    /// The winner receives `alloc_bps`. Each existing beneficiary keeps its share of the
+    /// remaining `10_000 - alloc_bps`, scaled with floor division. The rounding remainder
+    /// goes to the winner, so the result always sums to exactly 10_000. A vault with no
+    /// explicit split is treated as 100% to its primary beneficiary. If the winner is
+    /// already in the split, their share is merged into their existing entry.
+    ///
+    /// Pure computation: nothing is written, so callers can fail without side effects.
+    fn apply_auction_allocation(
+        env: &Env,
+        vault: &Vault,
+        winner: &Address,
+        alloc_bps: u32,
+    ) -> Result<Vec<BeneficiaryEntry>, ContractError> {
+        if alloc_bps == 0 || alloc_bps > 10_000 {
+            return Err(ContractError::InvalidBps);
+        }
+
+        let base: Vec<BeneficiaryEntry> = if vault.beneficiaries.is_empty() {
+            let mut primary_only = Vec::new(env);
+            primary_only.push_back(BeneficiaryEntry {
+                address: vault.beneficiary.clone(),
+                bps: 10_000,
+                minimum_threshold: 0,
+            });
+            primary_only
+        } else {
+            vault.beneficiaries.clone()
+        };
+
+        let base_total: u32 = base.iter().map(|e| e.bps).sum();
+        if base_total != 10_000 {
+            return Err(ContractError::InvalidBps);
+        }
+
+        let retained_bps = 10_000 - alloc_bps;
+        let scale = |bps: u32| -> u32 { ((bps as u64) * (retained_bps as u64) / 10_000) as u32 };
+        let distributed: u32 = base.iter().map(|e| scale(e.bps)).sum();
+        let winner_share = alloc_bps + (retained_bps - distributed);
+
+        let mut split: Vec<BeneficiaryEntry> = Vec::new(env);
+        let mut winner_listed = false;
+        for entry in base.iter() {
+            let mut bps = scale(entry.bps);
+            if entry.address == *winner {
+                winner_listed = true;
+                bps += winner_share;
+            }
+            if bps > 0 {
+                split.push_back(BeneficiaryEntry {
+                    address: entry.address,
+                    bps,
+                    minimum_threshold: entry.minimum_threshold,
+                });
+            }
+        }
+        if !winner_listed {
+            split.push_back(BeneficiaryEntry {
+                address: winner.clone(),
+                bps: winner_share,
+                minimum_threshold: 0,
+            });
+        }
+
+        if split.len() > MAX_BENEFICIARIES {
+            return Err(ContractError::BeneficiaryCapacityExceeded);
+        }
+        Ok(split)
     }
 
     /// Extends passkey expiry - Issue #396
