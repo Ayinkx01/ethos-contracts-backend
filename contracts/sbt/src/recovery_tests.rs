@@ -1,7 +1,7 @@
 #![cfg(test)]
 
 use super::*;
-use soroban_sdk::{bytes, testutils::Address as _, vec};
+use soroban_sdk::{bytes, testutils::{Address as _, Ledger as _}, vec};
 
 fn setup() -> (Env, Address, Address) {
     let env = Env::default();
@@ -88,7 +88,7 @@ fn redeeming_without_generated_codes_panics_no_recovery_codes() {
         .unwrap_err();
     assert_eq!(
         err,
-        soroban_sdk::Error::from_contract_error(SbtError::NoRecoveryCodes as u32)
+        Ok(soroban_sdk::Error::from_contract_error(SbtError::NoRecoveryCodes as u32))
     );
 }
 
@@ -130,7 +130,7 @@ fn recovery_is_blocked_for_fractionally_owned_sbt() {
         .unwrap_err();
     assert_eq!(
         err,
-        soroban_sdk::Error::from_contract_error(SbtError::FractionalOwnershipExists as u32)
+        Ok(soroban_sdk::Error::from_contract_error(SbtError::FractionalOwnershipExists as u32))
     );
 }
 
@@ -189,7 +189,7 @@ fn rate_limit_bounds_attempts_per_window() {
         .unwrap_err();
     assert_eq!(
         err,
-        soroban_sdk::Error::from_contract_error(SbtError::RecoveryRateLimited as u32)
+        Ok(soroban_sdk::Error::from_contract_error(SbtError::RecoveryRateLimited as u32))
     );
     assert_eq!(client.owner_of(&sbt_id), owner);
 }
@@ -217,8 +217,7 @@ fn rate_limit_window_resets_after_elapsed_time() {
         .try_recover_sbt_with_recovery_code(&sbt_id, &valid_code, &new_holder)
         .is_err());
 
-    env.ledger()
-        .set_timestamp(1_000 + RECOVERY_ATTEMPT_WINDOW_SECONDS);
+    env.ledger().set_timestamp(1_000 + RECOVERY_ATTEMPT_WINDOW_SECONDS);
     assert!(client.recover_sbt_with_recovery_code(&sbt_id, &valid_code, &new_holder));
     assert_eq!(client.owner_of(&sbt_id), new_holder);
 }

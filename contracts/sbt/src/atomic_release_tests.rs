@@ -132,7 +132,7 @@ fn atomic_release_accepts_batch_exactly_at_cap() {
     // All at cap — must not panic.
     let results = client.atomic_release_credentials(&ids);
     assert_eq!(results.len(), MAX_CREDENTIAL_BATCH);
-    assert!(results.iter().all(|r| *r));
+    assert!(results.iter().all(|r| r));
 }
 
 /// A batch of MAX_CREDENTIAL_BATCH + 1 must be rejected with BatchTooLarge
@@ -153,10 +153,10 @@ fn atomic_release_rejects_batch_above_cap() {
         .try_atomic_release_credentials(&ids)
         .unwrap_err()
         .unwrap();
-    assert_eq!(err, SbtError::BatchTooLarge);
+    assert_eq!(err, SbtError::BatchTooLarge.into());
 
     // No credential should have been released.
     for id in ids.iter() {
-        assert!(!client.get_escrow_status(id).unwrap().released);
+        assert!(!client.get_escrow_status(&id).unwrap().released);
     }
 }
