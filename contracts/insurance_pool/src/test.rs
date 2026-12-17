@@ -439,3 +439,153 @@ fn processing_unknown_or_decided_claim_is_rejected() {
         .unwrap();
     assert_eq!(err, InsuranceError::ClaimNotFound);
 }
+
+// ── claim decision deadline (#1103) ──────────────────────────────────────────
+
+const WINDOW: u64 = CLAIM_DECISION_WINDOW_SECS;
+
+#[test]
+fn claim_can_be_decided_up_to_and_including_its_deadline() {
+    let ctx = Ctx::new(RATE_BPS);
+    ctx.fund(10_000);
+    let owner = ctx.buy(1, 1_000, YEAR);
+    let id = ctx.client().file_claim(&owner, &1, &100);
+    assert_eq!(
+        ctx.client().get_claim(&id).unwrap().decide_by,
+        START + WINDOW
+    );
+
+    ctx.set_time(START + WINDOW);
+    assert_eq!(ctx.client().process_claim(&ctx.admin, &id, &true), 100);
+}
+
+#[test]
+fn claim_cannot_be_decided_after_its_deadline() {
+    let ctx = Ctx::new(RATE_BPS);
+    ctx.fund(10_000);
+    let owner = ctx.buy(1, 1_000, YEAR);
+    let id = ctx.client().file_claim(&owner, &1, &100);
+
+    ctx.set_time(START + WINDOW + 1);
+    let err = ctx
+        .client()
+        .try_process_claim(&ctx.admin, &id, &true)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, InsuranceError::DecisionWindowClosed);
+    let err = ctx
+        .client()
+        .try_process_claim(&ctx.admin, &id, &false)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, InsuranceError::DecisionWindowClosed);
+    assert_eq!(
+        ctx.client().get_claim(&id).unwrap().status,
+        ClaimStatus::Pending
+    );
+}
+
+#[test]
+fn expired_claim_cannot_be_closed_before_its_deadline() {
+    let ctx = Ctx::new(RATE_BPS);
+    let owner = ctx.buy(1, 1_000, YEAR);
+    let id = ctx.client().file_claim(&owner, &1, &100);
+
+    ctx.set_time(START + WINDOW);
+    let err = ctx
+        .client()
+        .try_close_expired_claim(&ctx.admin, &id)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, InsuranceError::DecisionWindowOpen);
+}
+
+#[test]
+fn closing_expired_claim_releases_pending_amount() {
+    let ctx = Ctx::new(RATE_BPS);
+    let owner = ctx.buy(1, 1_000, YEAR);
+    let id = ctx.client().file_claim(&owner, &1, &1_000);
+    assert_eq!(ctx.client().get_coverage(&1).unwrap().pending, 1_000);
+
+    ctx.set_time(START + WINDOW + 1);
+    ctx.client().close_expired_claim(&ctx.admin, &id);
+
+    assert_eq!(
+        ctx.client().get_claim(&id).unwrap().status,
+        ClaimStatus::Expired
+    );
+    let coverage = ctx.client().get_coverage(&1).unwrap();
+    assert_eq!(coverage.pending, 0);
+    assert_eq!(coverage.remaining, 1_000);
+    // The released amount can be claimed again.
+    ctx.client().file_claim(&owner, &1, &1_000);
+}
+
+#[test]
+fn only_admin_can_close_expired_claim() {
+    let ctx = Ctx::new(RATE_BPS);
+    let owner = ctx.buy(1, 1_000, YEAR);
+    let id = ctx.client().file_claim(&owner, &1, &100);
+    ctx.set_time(START + WINDOW + 1);
+    let stranger = Address::generate(&ctx.env);
+
+    let err = ctx
+        .client()
+        .try_close_expired_claim(&stranger, &id)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, InsuranceError::NotAdmin);
+}
+
+#[test]
+fn decided_or_unknown_claim_cannot_be_closed() {
+    let ctx = Ctx::new(RATE_BPS);
+    ctx.fund(10_000);
+    let owner = ctx.buy(1, 1_000, YEAR);
+    let decided = ctx.client().file_claim(&owner, &1, &100);
+    ctx.client().process_claim(&ctx.admin, &decided, &true);
+    let pending = ctx.client().file_claim(&owner, &1, &100);
+    ctx.set_time(START + WINDOW + 1);
+
+    let err = ctx
+        .client()
+        .try_close_expired_claim(&ctx.admin, &decided)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, InsuranceError::ClaimNotPending);
+
+    let err = ctx
+        .client()
+        .try_close_expired_claim(&ctx.admin, &99)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, InsuranceError::ClaimNotFound);
+
+    // The other claim is still pending and can be closed.
+    ctx.client().close_expired_claim(&ctx.admin, &pending);
+}
+
+#[test]
+fn renewal_is_possible_after_expired_claim_is_closed() {
+    let ctx = Ctx::new(RATE_BPS);
+    // Coverage runs 60 days, so it is still in force when the claim's window ends.
+    let owner = ctx.buy(1, 1_000, 60 * 86_400);
+    let id = ctx.client().file_claim(&owner, &1, &500);
+
+    ctx.set_time(START + WINDOW + 1);
+    let err = ctx
+        .client()
+        .try_purchase_coverage(&owner, &1, &1_000, &YEAR)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, InsuranceError::CoverageExists);
+
+    ctx.client().close_expired_claim(&ctx.admin, &id);
+    ctx.set_time(START + 60 * 86_400 + 1);
+    ctx.mint(&owner, 1_000);
+    ctx.client().purchase_coverage(&owner, &1, &1_000, &YEAR);
+
+    let coverage = ctx.client().get_coverage(&1).unwrap();
+    assert_eq!(coverage.limit, 1_000);
+    assert_eq!(coverage.pending, 0);
+}

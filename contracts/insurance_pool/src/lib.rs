@@ -17,6 +17,10 @@
 //!   payable under the same coverage until it expires.
 //! * A new coverage may replace an old one only after the old one has expired
 //!   and no claim on it is pending.
+//! * Each claim has a decision deadline of `CLAIM_DECISION_WINDOW_SECS` from
+//!   filing. After it passes the admin can no longer approve or reject the
+//!   claim, and must close it with `close_expired_claim`, which releases the
+//!   pending amount so the vault can be insured again.
 
 #![no_std]
 
@@ -30,6 +34,8 @@ const SECONDS_PER_YEAR: i128 = 365 * 86_400;
 const BPS_DENOMINATOR: i128 = 10_000;
 /// Annual premium rates above 100% are rejected.
 pub const MAX_PREMIUM_RATE_BPS: u32 = 10_000;
+/// How long the admin has to decide a claim after it is filed (30 days).
+pub const CLAIM_DECISION_WINDOW_SECS: u64 = 30 * 86_400;
 
 /// Persistent entries are refreshed when they have fewer than this many ledgers
 /// left, and extended to `TTL_EXTEND_TO` ledgers.
@@ -72,6 +78,8 @@ pub enum ClaimStatus {
     Paid,
     PartiallyPaid,
     Rejected,
+    /// Not decided before `decide_by`; closed by the admin, nothing paid.
+    Expired,
 }
 
 #[contracttype]
@@ -84,6 +92,8 @@ pub struct Claim {
     pub paid: i128,
     pub status: ClaimStatus,
     pub filed_at: u64,
+    /// Last timestamp at which the admin may approve or reject this claim.
+    pub decide_by: u64,
 }
 
 #[contracterror]
@@ -103,6 +113,8 @@ pub enum InsuranceError {
     ClaimNotFound = 11,
     ClaimNotPending = 12,
     NotAdmin = 13,
+    DecisionWindowClosed = 14,
+    DecisionWindowOpen = 15,
 }
 
 #[contract]
@@ -261,6 +273,7 @@ impl InsurancePool {
             paid: 0,
             status: ClaimStatus::Pending,
             filed_at: now,
+            decide_by: now.saturating_add(CLAIM_DECISION_WINDOW_SECS),
         };
         Self::write_claim(&env, id, &claim);
 
@@ -282,6 +295,9 @@ impl InsurancePool {
         let mut claim = Self::read_claim(&env, claim_id).ok_or(InsuranceError::ClaimNotFound)?;
         if claim.status != ClaimStatus::Pending {
             return Err(InsuranceError::ClaimNotPending);
+        }
+        if env.ledger().timestamp() > claim.decide_by {
+            return Err(InsuranceError::DecisionWindowClosed);
         }
         let mut coverage =
             Self::read_coverage(&env, claim.vault_id).ok_or(InsuranceError::CoverageNotFound)?;
@@ -314,6 +330,34 @@ impl InsurancePool {
         env.events()
             .publish((symbol_short!("ins_pay"), claim_id), payout);
         Ok(payout)
+    }
+
+    /// Admin only. Closes a pending claim whose decision deadline has passed.
+    /// Releases its pending amount so the coverage can be claimed against again
+    /// and, once expired, replaced.
+    pub fn close_expired_claim(
+        env: Env,
+        admin: Address,
+        claim_id: u64,
+    ) -> Result<(), InsuranceError> {
+        Self::require_admin(&env, &admin)?;
+        let mut claim = Self::read_claim(&env, claim_id).ok_or(InsuranceError::ClaimNotFound)?;
+        if claim.status != ClaimStatus::Pending {
+            return Err(InsuranceError::ClaimNotPending);
+        }
+        if env.ledger().timestamp() <= claim.decide_by {
+            return Err(InsuranceError::DecisionWindowOpen);
+        }
+        let mut coverage =
+            Self::read_coverage(&env, claim.vault_id).ok_or(InsuranceError::CoverageNotFound)?;
+        coverage.pending -= claim.requested;
+        claim.status = ClaimStatus::Expired;
+
+        Self::write_coverage(&env, claim.vault_id, &coverage);
+        Self::write_claim(&env, claim_id, &claim);
+        env.events()
+            .publish((symbol_short!("ins_exp"), claim_id), claim.vault_id);
+        Ok(())
     }
 
     /// Coverage held for `vault_id`, if any.
