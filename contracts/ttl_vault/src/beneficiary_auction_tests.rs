@@ -640,3 +640,105 @@ fn test_auction_finalize_after_release_is_rejected() {
     assert!(!auction.finalized);
     assert_eq!(auction.winner, None);
 }
+
+// ========== Issue #1070: bounded bid count per auction ==========
+
+#[test]
+fn test_auction_bid_cap_default_is_100() {
+    let (_env, _owner, _, _vault_id, client) = setup_auction();
+    assert_eq!(client.get_max_auction_bids(), 100u32);
+}
+
+#[test]
+fn test_auction_bid_cap_rejects_bids_over_limit() {
+    let (env, owner, _, vault_id, client) = setup_auction();
+
+    client.set_max_auction_bids(&2u32);
+    assert_eq!(client.get_max_auction_bids(), 2u32);
+
+    let now = env.ledger().timestamp() as u64;
+    let start = now + 100;
+    let end = start + 604_800u64;
+    client.create_beneficiary_auction(&vault_id, &owner, &start, &end, &3_000u32, &100_000i128);
+
+    env.ledger().set_timestamp((start + 10) as u64);
+    let b1 = Address::generate(&env);
+    let b2 = Address::generate(&env);
+    let b3 = Address::generate(&env);
+    client.place_auction_bid(&vault_id, &b1, &200_000i128, &3_000u32);
+    client.place_auction_bid(&vault_id, &b2, &900_000i128, &3_000u32);
+
+    let err = client
+        .try_place_auction_bid(&vault_id, &b3, &9_000_000i128, &3_000u32)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::AuctionBidLimitReached);
+
+    // The rejected bid is not recorded.
+    let bids = client.get_beneficiary_auction_bids(&vault_id);
+    assert_eq!(bids.len(), 2);
+}
+
+#[test]
+fn test_auction_bid_cap_still_allows_finalization_with_highest_capped_bid() {
+    let (env, owner, _, vault_id, client) = setup_auction();
+
+    client.set_max_auction_bids(&2u32);
+
+    let now = env.ledger().timestamp() as u64;
+    let start = now + 100;
+    let end = start + 604_800u64;
+    client.create_beneficiary_auction(&vault_id, &owner, &start, &end, &3_000u32, &100_000i128);
+
+    env.ledger().set_timestamp((start + 10) as u64);
+    let low = Address::generate(&env);
+    let high = Address::generate(&env);
+    let late_high = Address::generate(&env);
+    client.place_auction_bid(&vault_id, &low, &200_000i128, &3_000u32);
+    client.place_auction_bid(&vault_id, &high, &900_000i128, &3_000u32);
+    assert!(client
+        .try_place_auction_bid(&vault_id, &late_high, &9_000_000i128, &3_000u32)
+        .is_err());
+
+    env.ledger().set_timestamp((end + 1) as u64);
+    client.finalize_beneficiary_auction(&vault_id);
+
+    let auction = client.get_beneficiary_auction(&vault_id).unwrap();
+    assert!(auction.finalized);
+    assert_eq!(auction.winner, Some(high.clone()));
+
+    let vault = client.get_vault(&vault_id).unwrap();
+    assert_eq!(bps_of(&vault, &high), Some(3_000));
+}
+
+#[test]
+fn test_auction_bid_cap_lowered_mid_auction_keeps_existing_bids() {
+    let (env, owner, _, vault_id, client) = setup_auction();
+
+    let now = env.ledger().timestamp() as u64;
+    let start = now + 100;
+    let end = start + 604_800u64;
+    client.create_beneficiary_auction(&vault_id, &owner, &start, &end, &3_000u32, &100_000i128);
+
+    env.ledger().set_timestamp((start + 10) as u64);
+    let b1 = Address::generate(&env);
+    let b2 = Address::generate(&env);
+    client.place_auction_bid(&vault_id, &b1, &200_000i128, &3_000u32);
+    client.place_auction_bid(&vault_id, &b2, &300_000i128, &3_000u32);
+
+    // Lowering the cap below the current count only blocks new bids.
+    client.set_max_auction_bids(&1u32);
+    assert_eq!(client.get_beneficiary_auction_bids(&vault_id).len(), 2);
+    let b3 = Address::generate(&env);
+    assert!(client
+        .try_place_auction_bid(&vault_id, &b3, &400_000i128, &3_000u32)
+        .is_err());
+}
+
+#[test]
+fn test_auction_bid_cap_zero_is_rejected() {
+    let (_env, _owner, _, _vault_id, client) = setup_auction();
+    let err = client.try_set_max_auction_bids(&0u32).unwrap_err().unwrap();
+    assert_eq!(err, ContractError::InvalidAmount);
+    assert_eq!(client.get_max_auction_bids(), 100u32);
+}

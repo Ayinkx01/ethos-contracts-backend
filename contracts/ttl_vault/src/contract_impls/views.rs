@@ -972,6 +972,12 @@ impl TtlVaultContract {
             return Err(ContractError::BeneficiaryCapacityExceeded);
         }
 
+        // Issue #1070: bound the bid list so storage and reads stay bounded.
+        let max_bids = Self::get_max_auction_bids(env.clone());
+        if auction.bids.len() >= max_bids {
+            return Err(ContractError::AuctionBidLimitReached);
+        }
+
         let bid = BeneficiaryAuctionBid {
             auction_id: auction.auction_id,
             bidder: bidder.clone(),
@@ -994,6 +1000,33 @@ impl TtlVaultContract {
         env.events()
             .publish((AUCTION_BID_TOPIC, vault_id), (bidder, bid_amount));
         Ok(())
+    }
+
+    /// Sets the maximum number of bids a beneficiary auction may hold - Issue #1070.
+    ///
+    /// Admin-only. Applies to bids placed after the change; existing bids are kept.
+    /// A value of 0 is rejected, since it would make every auction unbiddable.
+    pub fn set_max_auction_bids(env: Env, limit: u32) -> Result<(), ContractError> {
+        Self::require_admin(&env);
+        if limit == 0 {
+            return Err(ContractError::InvalidAmount);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::MaxAuctionBids, &limit);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        env.events().publish((AUCTION_BID_CAP_TOPIC,), limit);
+        Ok(())
+    }
+
+    /// Returns the maximum number of bids per beneficiary auction - Issue #1070.
+    pub fn get_max_auction_bids(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::MaxAuctionBids)
+            .unwrap_or(DEFAULT_MAX_AUCTION_BIDS)
     }
 
     /// Get beneficiary auction - Issue #527
@@ -1122,7 +1155,8 @@ impl TtlVaultContract {
         }
 
         let retained_bps = 10_000 - alloc_bps;
-        let scale = |bps: u32| -> u32 { ((bps as u64) * (retained_bps as u64) / 10_000) as u32 };
+        // Both factors are <= 10_000, so the product fits in u32.
+        let scale = |bps: u32| -> u32 { bps * retained_bps / 10_000 };
         let distributed: u32 = base.iter().map(|e| scale(e.bps)).sum();
         let winner_share = alloc_bps + (retained_bps - distributed);
 

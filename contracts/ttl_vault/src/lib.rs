@@ -161,7 +161,9 @@ use types::{
     WithdrawalRollback,
     AUCTION_BID_TOPIC,
     AUCTION_CREATED_TOPIC,
+    AUCTION_BID_CAP_TOPIC,
     AUCTION_FINALIZED_TOPIC,
+    DEFAULT_MAX_AUCTION_BIDS,
     BENEFICIARY_CONFLICT_FILED_TOPIC,
     BENEFICIARY_CONFLICT_RESOLVED_TOPIC,
     BEN_COMMITTED_TOPIC,
@@ -649,6 +651,8 @@ pub enum ContractError {
     InvalidRecoveryState = 178,
     // Issue #1068: a beneficiary auction can only be finalised once
     AuctionAlreadyFinalized = 179,
+    // Issue #1070: per-auction bid cap reached
+    AuctionBidLimitReached = 180,
 }
 
 #[contract]

@@ -485,6 +485,8 @@ pub enum DataKey {
     BeneficiaryAuction(u64),
     BeneficiaryAuctionBid(u64, Address),
     BeneficiaryAuctionCount,
+    /// Admin-configured cap on bids per beneficiary auction (Issue #1070).
+    MaxAuctionBids,
     // Issue #809: two-step protocol configuration
     PendingProtocolConfig,
     ProtocolConfigProposedAt,
@@ -1564,6 +1566,10 @@ pub const CLAIM_BENEFICIARY_VESTING_TOPIC: Symbol = symbol_short!("clm_bvst");
 pub const AUCTION_CREATED_TOPIC: Symbol = symbol_short!("auc_crt");
 pub const AUCTION_BID_TOPIC: Symbol = symbol_short!("auc_bid");
 pub const AUCTION_FINALIZED_TOPIC: Symbol = symbol_short!("auc_fin");
+pub const AUCTION_BID_CAP_TOPIC: Symbol = symbol_short!("auc_cap");
+
+/// Default maximum number of bids per beneficiary auction - Issue #1070.
+pub const DEFAULT_MAX_AUCTION_BIDS: u32 = 100;
 
 // Issue #809: two-step protocol configuration update
 pub const PROTOCOL_CONFIG_PROPOSED_TOPIC: Symbol = symbol_short!("pc_prop");

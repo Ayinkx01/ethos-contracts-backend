@@ -74,6 +74,7 @@ pub fn place_auction_bid(
 - `AuctionNotFound` - No auction for this vault
 - `AuctionEnded` - Auction window has closed
 - `InvalidAmount` - Bid is below minimum_bid
+- `AuctionBidLimitReached` - The auction already holds the maximum number of bids (Issue #1070)
 - `VaultNotFound` - Vault does not exist
 - `InvalidBeneficiary` - Bidder is the vault owner
 - `AmlFlaggedAddress` - Bidder failed AML compliance
@@ -107,6 +108,26 @@ pub fn finalize_beneficiary_auction(env: Env, vault_id: u64) -> Result<(), Contr
 - `AlreadyReleased` - The vault is no longer `Locked`, so its split cannot change (Issue #1069)
 - `BeneficiaryCapacityExceeded` - Applying the winner would exceed the 20-beneficiary limit
 - `AuctionAlreadyFinalized` - The auction was already finalized
+
+### `set_max_auction_bids`
+
+Set the maximum number of bids a beneficiary auction may hold (Issue #1070).
+
+```rust
+pub fn set_max_auction_bids(env: Env, limit: u32) -> Result<(), ContractError>
+```
+
+- Admin-only. The default is `DEFAULT_MAX_AUCTION_BIDS` (100).
+- Applies to bids placed after the change. Existing bids are kept, even if the new limit is lower than the current count.
+- `limit` must be at least 1. A value of 0 is rejected with `InvalidAmount`.
+
+### `get_max_auction_bids`
+
+```rust
+pub fn get_max_auction_bids(env: Env) -> u32
+```
+
+Returns the configured bid cap, or the default if none has been set.
 
 ### `get_beneficiary_auction`
 
@@ -236,6 +257,10 @@ pub struct BeneficiaryAuctionBid {
 }
 ```
 
+## Bid Cap
+
+Every bid is stored in one `BeneficiaryAuction` record, so an uncapped auction would grow without bound and make each bid more expensive to store and read. The admin sets a cap with `set_max_auction_bids` (default 100). Once an auction holds that many bids, further bids fail with `AuctionBidLimitReached`. Finalization still works on the capped bids.
+
 ## Events
 
 | Topic | Data | Emitted when |
@@ -243,6 +268,7 @@ pub struct BeneficiaryAuctionBid {
 | `auc_crt` | `(auction_id, start_time, end_time)` | Auction is created |
 | `auc_bid` | `(bidder, bid_amount)` | Bid is placed |
 | `auc_fin` | `(winner_address)` | Auction is finalized |
+| `auc_cap` | `(limit)` | Admin changes the bid cap |
 | `set_bens` | `(beneficiary_split)` | Finalization changes the vault's beneficiary split (winner exists) |
 
 ## Applying the Winner to Allocations
