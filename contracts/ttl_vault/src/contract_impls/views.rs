@@ -2415,10 +2415,16 @@ impl TtlVaultContract {
 
     /// Repays a TTL borrow, restoring the lender vault's TTL.
     ///
+    /// The lender's check-in is moved forward by the borrowed amount, but never
+    /// past `now + max_ttl_seconds - check_in_interval`. That is the latest
+    /// check-in that keeps the lender's deadline within the same bound that
+    /// `check_in` enforces. The check-in is never moved backwards.
+    ///
     /// # Errors
     /// * `NotOwner`               - caller is not borrower vault owner
     /// * `TtlBorrowNotFound`      - no borrow record exists
     /// * `TtlBorrowAlreadyRepaid` - borrow was already repaid
+    /// * `InvalidStateTransition` - the lender's check-in is already in the future
     pub fn repay_ttl_borrow(
         env: Env,
         borrower_vault_id: u64,
@@ -2438,8 +2444,26 @@ impl TtlVaultContract {
         if record.repaid {
             return Err(ContractError::TtlBorrowAlreadyRepaid);
         }
+        let now = env.ledger().timestamp();
         let mut lender = Self::load_vault(&env, record.lender_vault_id);
-        lender.last_check_in = lender.last_check_in.saturating_add(record.borrowed_seconds);
+        // A check-in in the future means stored state is inconsistent. Refuse to
+        // adjust it further, before anything is written.
+        if lender.last_check_in > now {
+            return Err(ContractError::InvalidStateTransition);
+        }
+        // Restore the borrowed time, capped so the lender's deadline stays within
+        // `now + max_ttl_seconds`, the bound that check-in enforces.
+        let max_ttl = Self::get_max_ttl_seconds(env.clone());
+        let latest_check_in = now
+            .saturating_add(max_ttl)
+            .saturating_sub(lender.check_in_interval);
+        let restored = lender
+            .last_check_in
+            .saturating_add(record.borrowed_seconds)
+            .min(latest_check_in);
+        // Never move the check-in backwards, even if it is already past the cap
+        // (for example after the maximum TTL was lowered).
+        lender.last_check_in = restored.max(lender.last_check_in);
         Self::save_vault(&env, record.lender_vault_id, &lender);
         record.repaid = true;
         env.storage().persistent().set(&key, &record);
