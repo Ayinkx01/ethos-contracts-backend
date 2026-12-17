@@ -545,10 +545,8 @@ pub enum DataKey {
     UpgradeManifest,
     UpgradeFunctionSignaturesHash,
     PendingUpgrade,
-
     // ── Issue #563: Cursor-based pagination ────────────────────────────────────
     // (No extra storage keys needed; pagination is computed from existing keys.)
-
 }
 
 /// Check-in history entry for TTL prediction - Issue #482

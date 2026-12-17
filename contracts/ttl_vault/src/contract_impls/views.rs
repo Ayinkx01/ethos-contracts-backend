@@ -67,7 +67,6 @@ impl TtlVaultContract {
         Self::try_load_vault(&env, vault_id)
     }
 
-
     /// Retrieves a captured vault state at a specific timestamp.
     ///
     /// # Returns
@@ -140,7 +139,6 @@ impl TtlVaultContract {
         }
         Some(vault.last_check_in + vault.check_in_interval)
     }
-
 
     /// Checks if a vault exists.
     ///
@@ -334,14 +332,12 @@ impl TtlVaultContract {
             .unwrap_or(Vec::new(&env))
     }
 
-
     pub fn get_veto_release_condition(env: Env, vault_id: u64) -> bool {
         env.storage()
             .persistent()
             .get(&DataKey::BeneficiaryReleaseConditionVeto(vault_id))
             .unwrap_or(false)
     }
-
 
     /// Gets the beneficiary status for a vault - Issue #397
     ///
@@ -357,7 +353,6 @@ impl TtlVaultContract {
             .get(&DataKey::BeneficiaryStatus(vault_id))
             .unwrap_or(BeneficiaryStatus::Pending)
     }
-
 
     pub fn get_beneficiary_release_triggers(
         env: Env,
@@ -380,14 +375,12 @@ impl TtlVaultContract {
         default_triggers
     }
 
-
     pub fn get_beneficiary_tier_threshold(env: Env, vault_id: u64, beneficiary: Address) -> i128 {
         env.storage()
             .persistent()
             .get(&DataKey::BeneficiaryTierThreshold(vault_id, beneficiary))
             .unwrap_or(0)
     }
-
 
     /// Get beneficiary-specific vesting schedule - Issue #525
     pub fn get_beneficiary_vesting(
@@ -399,7 +392,6 @@ impl TtlVaultContract {
             .persistent()
             .get(&DataKey::BeneficiaryVestingSchedule(vault_id, beneficiary))
     }
-
 
     /// Get beneficiary auction - Issue #527
     pub fn get_beneficiary_auction(env: Env, vault_id: u64) -> Option<BeneficiaryAuction> {
@@ -416,7 +408,6 @@ impl TtlVaultContract {
             .map_or_else(|| vec![&env], |a| a.bids)
     }
 
-
     /// Gets passkey expiry timestamp - Issue #396
     ///
     /// # Arguments
@@ -431,7 +422,6 @@ impl TtlVaultContract {
             .persistent()
             .get(&DataKey::PasskeyExpiry(vault_id, passkey_hash))
     }
-
 
     /// Returns the pending ownership transfer request for a vault, if any.
     ///
@@ -451,7 +441,6 @@ impl TtlVaultContract {
     }
 
     // --- Issue #378: Vault Metadata ---
-
 
     /// Returns the custom metadata history (bytes + timestamp) for a vault.
     pub fn get_custom_metadata_history(env: Env, vault_id: u64) -> Vec<CustomMetadataEntry> {
@@ -475,7 +464,6 @@ impl TtlVaultContract {
 
     // --- Issue #380: Vault Pause/Freeze ---
 
-
     /// Checks if a vault is paused.
     ///
     /// # Arguments
@@ -494,7 +482,6 @@ impl TtlVaultContract {
 
     // --- Issue #379: Conditional Release Logic ---
 
-
     /// Gets the release condition for a vault.
     ///
     /// # Arguments
@@ -506,7 +493,6 @@ impl TtlVaultContract {
     pub fn get_release_condition(env: Env, vault_id: u64) -> Option<ReleaseCondition> {
         Self::try_load_vault(&env, vault_id).map(|vault| vault.release_condition)
     }
-
 
     /// Helper to retrieve stored release conditions.
     ///
@@ -527,9 +513,7 @@ impl TtlVaultContract {
             })
     }
 
-
     // --- Issue #381: Vault Inheritance Chain ---
-
 
     /// Gets the parent vault ID for an inherited vault.
     ///
@@ -549,7 +533,6 @@ impl TtlVaultContract {
 
     // --- Issue #443: Vault Archival and Restoration API ---
 
-
     /// Returns archived vault metadata if a snapshot was saved before archival.
     ///
     /// When a vault's TTL is about to lapse, operators can snapshot its state via
@@ -568,9 +551,7 @@ impl TtlVaultContract {
             .get(&DataKey::ArchivedVault(vault_id))
     }
 
-
     // ── Beneficiary Anonymity (ZK commitment) ────────────────────────────────
-
 
     /// Returns the beneficiary commitment for a vault, if one exists.
     pub fn get_beneficiary_commitment(env: Env, vault_id: u64) -> Option<BeneficiaryCommitment> {
@@ -588,15 +569,12 @@ impl TtlVaultContract {
 
     // --- helpers ---
 
-
     /// Returns the first page of the vault activity log.
     pub fn get_vault_activity_log(env: Env, vault_id: u64) -> Vec<AuditEntry> {
         Self::get_vault_audit_log_page(env, vault_id, 0, Self::AUDIT_LOG_PAGE_SIZE)
     }
 
-
     // ── Issue: TTL Borrowing ──────────────────────────────────────────────────
-
 
     /// Returns the active TTL borrow record for a vault, if any.
     pub fn get_ttl_borrow(env: Env, borrower_vault_id: u64) -> Option<TtlBorrowRecord> {
@@ -606,7 +584,6 @@ impl TtlVaultContract {
     }
 
     // ── Issue: Check-in Rate Limiting ─────────────────────────────────────────
-
 
     /// Returns the configured minimum check-in cooldown in seconds.
     /// Defaults to `DEFAULT_MIN_CHECKIN_COOLDOWN` (60s) if not set.
@@ -627,9 +604,7 @@ impl TtlVaultContract {
 
     // ── Issue: Accelerated TTL Decay ──────────────────────────────────────────
 
-
     // ── Issue: Geographic Check-in Tracking ───────────────────────────────────
-
 
     /// Returns any legacy geographic history still present in contract storage.
     ///
