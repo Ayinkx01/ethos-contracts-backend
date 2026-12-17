@@ -793,109 +793,53 @@ impl TtlVaultContract {
         let mut vault = Self::load_vault(&env, vault_id);
         vault.owner.require_auth();
 
-        let staking_key = DataKey::TokenStaking(vault_id);
-        let staking = env
-            .storage()
-            .persistent()
-            .get::<DataKey, TokenStaking>(&staking_key)
-            .unwrap_or_else(|| panic_with_error!(&env, ContractError::InvalidAmount));
+        let (staking, mut yield_config) = Self::load_yield_inputs(&env, vault_id);
 
-        let yield_key = DataKey::YieldDistributionConfig(vault_id);
-        let mut yield_config = env
-            .storage()
-            .persistent()
-            .get::<DataKey, YieldDistributionConfig>(&yield_key)
-            .unwrap_or_else(|| panic_with_error!(&env, ContractError::InvalidAmount));
-
-        if !staking.is_active {
-            panic_with_error!(&env, ContractError::InvalidAmount);
-        }
-
-        // Calculate only yield accrued since the last distribution, or staking
-        // activation if that happened more recently.
         let now = env.ledger().timestamp();
-        let accrual_start = yield_config.last_distribution.max(staking.staking_start);
-        let time_elapsed = now.saturating_sub(accrual_start);
-        let yield_amount = (staking.staked_amount as i128)
-            .checked_mul(staking.annual_yield_bps as i128)
-            .and_then(|v| v.checked_mul(time_elapsed as i128))
-            .and_then(|v| v.checked_div(10000 * 365 * 86400))
-            .unwrap_or(0);
-
+        let yield_amount = Self::accrued_yield(&staking, &yield_config, now);
         if yield_amount <= 0 {
             return;
         }
 
-        match &yield_config.mode {
+        match yield_config.mode.clone() {
             YieldDistributionMode::DistributeToBeneficiary => {
-                // Transfer yield to beneficiary
-                let token_client = token::Client::new(&env, &vault.token_address);
-                crate::aml::require_compliant(&env, &vault.beneficiary);
-                token_client.transfer(
-                    &env.current_contract_address(),
-                    &vault.beneficiary,
-                    &yield_amount,
+                Self::pay_yield_to_beneficiary(
+                    &env,
+                    vault_id,
+                    &vault,
+                    &mut yield_config,
+                    yield_amount,
                 );
-                yield_config.total_distributed = yield_config
-                    .total_distributed
-                    .checked_add(yield_amount)
-                    .unwrap_or(yield_config.total_distributed);
-                env.events()
-                    .publish((YIELD_DISTRIBUTED_TOPIC, vault_id), yield_amount);
             }
             YieldDistributionMode::Reinvest => {
-                // Reinvest yield back into vault
-                vault.balance = vault
-                    .balance
-                    .checked_add(yield_amount)
-                    .unwrap_or(vault.balance);
-                yield_config.total_reinvested = yield_config
-                    .total_reinvested
-                    .checked_add(yield_amount)
-                    .unwrap_or(yield_config.total_reinvested);
-                env.events()
-                    .publish((YIELD_REINVESTED_TOPIC, vault_id), yield_amount);
+                Self::reinvest_yield(&env, vault_id, &mut vault, &mut yield_config, yield_amount);
             }
             YieldDistributionMode::Split(beneficiary_bps) => {
-                // Split yield between beneficiary and reinvestment
-                let beneficiary_amount = (yield_amount as i128)
-                    .checked_mul(*beneficiary_bps as i128)
-                    .and_then(|v| v.checked_div(10000))
-                    .unwrap_or(0);
-                let reinvest_amount = yield_amount.saturating_sub(beneficiary_amount);
-
+                let (beneficiary_amount, reinvest_amount) =
+                    Self::split_yield(yield_amount, beneficiary_bps);
                 if beneficiary_amount > 0 {
-                    let token_client = token::Client::new(&env, &vault.token_address);
-                    crate::aml::require_compliant(&env, &vault.beneficiary);
-                    token_client.transfer(
-                        &env.current_contract_address(),
-                        &vault.beneficiary,
-                        &beneficiary_amount,
+                    Self::pay_yield_to_beneficiary(
+                        &env,
+                        vault_id,
+                        &vault,
+                        &mut yield_config,
+                        beneficiary_amount,
                     );
-                    yield_config.total_distributed = yield_config
-                        .total_distributed
-                        .checked_add(beneficiary_amount)
-                        .unwrap_or(yield_config.total_distributed);
-                    env.events()
-                        .publish((YIELD_DISTRIBUTED_TOPIC, vault_id), beneficiary_amount);
                 }
-
                 if reinvest_amount > 0 {
-                    vault.balance = vault
-                        .balance
-                        .checked_add(reinvest_amount)
-                        .unwrap_or(vault.balance);
-                    yield_config.total_reinvested = yield_config
-                        .total_reinvested
-                        .checked_add(reinvest_amount)
-                        .unwrap_or(yield_config.total_reinvested);
-                    env.events()
-                        .publish((YIELD_REINVESTED_TOPIC, vault_id), reinvest_amount);
+                    Self::reinvest_yield(
+                        &env,
+                        vault_id,
+                        &mut vault,
+                        &mut yield_config,
+                        reinvest_amount,
+                    );
                 }
             }
         }
 
         yield_config.last_distribution = now;
+        let yield_key = DataKey::YieldDistributionConfig(vault_id);
         env.storage().persistent().set(&yield_key, &yield_config);
         env.storage()
             .persistent()
@@ -904,6 +848,95 @@ impl TtlVaultContract {
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+    }
+
+    /// Loads the staking and yield configuration used by `distribute_yield`.
+    /// Panics with `InvalidAmount` if either is missing or staking is inactive.
+    fn load_yield_inputs(env: &Env, vault_id: u64) -> (TokenStaking, YieldDistributionConfig) {
+        let staking = env
+            .storage()
+            .persistent()
+            .get::<DataKey, TokenStaking>(&DataKey::TokenStaking(vault_id))
+            .unwrap_or_else(|| panic_with_error!(env, ContractError::InvalidAmount));
+
+        let yield_config = env
+            .storage()
+            .persistent()
+            .get::<DataKey, YieldDistributionConfig>(&DataKey::YieldDistributionConfig(vault_id))
+            .unwrap_or_else(|| panic_with_error!(env, ContractError::InvalidAmount));
+
+        if !staking.is_active {
+            panic_with_error!(env, ContractError::InvalidAmount);
+        }
+
+        (staking, yield_config)
+    }
+
+    /// Yield accrued since the last distribution, or since staking started if
+    /// that happened more recently. Returns 0 when nothing has accrued.
+    fn accrued_yield(
+        staking: &TokenStaking,
+        yield_config: &YieldDistributionConfig,
+        now: u64,
+    ) -> i128 {
+        let accrual_start = yield_config.last_distribution.max(staking.staking_start);
+        let time_elapsed = now.saturating_sub(accrual_start);
+        (staking.staked_amount as i128)
+            .checked_mul(staking.annual_yield_bps as i128)
+            .and_then(|v| v.checked_mul(time_elapsed as i128))
+            .and_then(|v| v.checked_div(10000 * 365 * 86400))
+            .unwrap_or(0)
+    }
+
+    /// Splits `yield_amount` into `(beneficiary_share, reinvest_share)`.
+    /// The beneficiary share is rounded down and the remainder is reinvested.
+    fn split_yield(yield_amount: i128, beneficiary_bps: u32) -> (i128, i128) {
+        let beneficiary_amount = yield_amount
+            .checked_mul(beneficiary_bps as i128)
+            .and_then(|v| v.checked_div(10000))
+            .unwrap_or(0);
+        (
+            beneficiary_amount,
+            yield_amount.saturating_sub(beneficiary_amount),
+        )
+    }
+
+    /// Transfers `amount` of yield to the vault beneficiary and records it in
+    /// `total_distributed`. The caller must ensure `amount > 0`.
+    fn pay_yield_to_beneficiary(
+        env: &Env,
+        vault_id: u64,
+        vault: &Vault,
+        yield_config: &mut YieldDistributionConfig,
+        amount: i128,
+    ) {
+        let token_client = token::Client::new(env, &vault.token_address);
+        crate::aml::require_compliant(env, &vault.beneficiary);
+        token_client.transfer(&env.current_contract_address(), &vault.beneficiary, &amount);
+        yield_config.total_distributed = yield_config
+            .total_distributed
+            .checked_add(amount)
+            .unwrap_or(yield_config.total_distributed);
+        env.events()
+            .publish((YIELD_DISTRIBUTED_TOPIC, vault_id), amount);
+    }
+
+    /// Credits `amount` of yield back to the vault balance and records it in
+    /// `total_reinvested`. The caller must ensure `amount > 0`.
+    fn reinvest_yield(
+        env: &Env,
+        vault_id: u64,
+        vault: &mut Vault,
+        yield_config: &mut YieldDistributionConfig,
+        amount: i128,
+    ) {
+        vault.balance = vault.balance.checked_add(amount).unwrap_or(vault.balance);
+        yield_config.total_reinvested = yield_config
+            .total_reinvested
+            .checked_add(amount)
+            .unwrap_or(yield_config.total_reinvested);
+        env.events()
+            .publish((YIELD_REINVESTED_TOPIC, vault_id), amount);
     }
 
     /// Returns whether the contract is currently paused.

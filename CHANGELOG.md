@@ -142,6 +142,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Implement audit log persistence and retention policy (#961)
 
 ### Changed
+- Split `distribute_yield` into validation, accrual, payment and reinvestment helpers with unchanged behaviour; add unit tests for the pure helpers (#1078)
 - Move 41 state-mutating functions out of `contract_impls/views.rs` into their domain modules; `views.rs` is now read-only, enforced by `scripts/check_views_read_only.sh` (#1076)
 - Docs/feat: implement issues #584, #585, #586, #588 (#644)
 - Test implementations for 4 backend features (#625)

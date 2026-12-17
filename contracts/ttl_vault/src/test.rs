@@ -7587,3 +7587,68 @@ fn test_emit_expiry_warnings_enforces_maximum_batch_size() {
         soroban_sdk::Error::from_contract_error(ContractError::BatchSizeExceeded as u32)
     );
 }
+
+// ---- Issue #1078: distribute_yield helper unit tests ----
+
+fn yield_test_staking(env: &Env, staked: i128, start: u64, bps: u32) -> TokenStaking {
+    TokenStaking {
+        vault_id: 1,
+        staking_pool: Address::generate(env),
+        staked_amount: staked,
+        staking_start: start,
+        annual_yield_bps: bps,
+        is_active: true,
+    }
+}
+
+fn yield_test_config(last_distribution: u64, mode: YieldDistributionMode) -> YieldDistributionConfig {
+    YieldDistributionConfig {
+        vault_id: 1,
+        mode,
+        last_distribution,
+        total_distributed: 0,
+        total_reinvested: 0,
+    }
+}
+
+#[test]
+fn test_split_yield_rounds_beneficiary_share_down() {
+    assert_eq!(TtlVaultContract::split_yield(100, 0), (0, 100));
+    assert_eq!(TtlVaultContract::split_yield(100, 10_000), (100, 0));
+    assert_eq!(TtlVaultContract::split_yield(101, 5_000), (50, 51));
+    assert_eq!(TtlVaultContract::split_yield(0, 5_000), (0, 0));
+}
+
+#[test]
+fn test_accrued_yield_counts_from_last_distribution_when_later_than_start() {
+    let env = Env::default();
+    let year: u64 = 365 * 86_400;
+    // 100% APR on 1_000_000 staked, staking began at 1_000.
+    let staking = yield_test_staking(&env, 1_000_000, 1_000, 10_000);
+    // Last distribution half a year after start: only the second half accrues.
+    let config = yield_test_config(1_000 + year / 2, YieldDistributionMode::Reinvest);
+    assert_eq!(
+        TtlVaultContract::accrued_yield(&staking, &config, 1_000 + year),
+        500_000
+    );
+}
+
+#[test]
+fn test_accrued_yield_counts_from_staking_start_when_later_than_last_distribution() {
+    let env = Env::default();
+    let year: u64 = 365 * 86_400;
+    let staking = yield_test_staking(&env, 1_000_000, 1_000, 10_000);
+    let config = yield_test_config(0, YieldDistributionMode::Reinvest);
+    assert_eq!(
+        TtlVaultContract::accrued_yield(&staking, &config, 1_000 + year),
+        1_000_000
+    );
+}
+
+#[test]
+fn test_accrued_yield_is_zero_before_accrual_start() {
+    let env = Env::default();
+    let staking = yield_test_staking(&env, 1_000_000, 1_000, 10_000);
+    let config = yield_test_config(0, YieldDistributionMode::Reinvest);
+    assert_eq!(TtlVaultContract::accrued_yield(&staking, &config, 500), 0);
+}
