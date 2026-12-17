@@ -162,7 +162,7 @@ pub fn register_backup_slice(
         },
     );
 
-    backup_slice_id
+    Ok(backup_slice_id)
 }
 
 /// Get list of backup slices for a primary slice.
