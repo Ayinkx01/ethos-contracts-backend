@@ -25,10 +25,18 @@
 //! conditions can never be silently ignored. `atomic_release_credentials`
 //! re-parses the stored blob and enforces every condition on-chain before
 //! releasing credentials.
+//!
+//! # Admin controls (#1090)
+//!
+//! `initialize(admin)` sets the admin once and requires the admin's
+//! authorization. The admin can `pause` and `unpause` escrow creation and
+//! release, and can `upgrade` the contract WASM. While paused, `escrow_sbt`
+//! and `atomic_release_credentials` panic.
 
 use soroban_sdk::xdr::{FromXdr, ToXdr};
 use soroban_sdk::{
-    contract, contractimpl, contracttype, symbol_short, Address, Bytes, Env, Symbol, Vec,
+    contract, contractimpl, contracttype, symbol_short, Address, Bytes, BytesN, ContractExecutable,
+    Env, Symbol, Vec,
 };
 
 const CONDITIONS_VERSION: u8 = 1;
@@ -64,6 +72,13 @@ pub struct EscrowRecord {
     pub escrow_agent: Address,
     pub conditions: Bytes,
     pub released: bool,
+}
+
+/// Instance-storage keys for admin controls (#1090).
+#[contracttype]
+pub enum DataKey {
+    Admin,
+    Paused,
 }
 
 fn escrow_key(env: &Env, sbt_id: u64) -> Symbol {
@@ -182,6 +197,7 @@ impl EscrowContract {
     /// documented at the top of this module; it is validated eagerly here so
     /// malformed blobs are rejected at creation time.
     pub fn escrow_sbt(env: Env, sbt_id: u64, escrow_agent: Address, conditions: Bytes) {
+        ensure_not_paused(&env);
         escrow_agent.require_auth();
         // Validate the schema up front; panics on malformed conditions.
         let _ = parse_conditions(&env, &conditions);
@@ -201,6 +217,7 @@ impl EscrowContract {
     /// Release credentials for `sbt_id`. Every stored condition is evaluated
     /// on-chain before the release is recorded.
     pub fn atomic_release_credentials(env: Env, sbt_id: u64, signers: Vec<Address>) {
+        ensure_not_paused(&env);
         let key = escrow_key(&env, sbt_id);
         let mut record: EscrowRecord = env
             .storage()
@@ -220,6 +237,71 @@ impl EscrowContract {
         env.events()
             .publish((EVENT_RELEASED, sbt_id), record.escrow_agent.clone());
     }
+
+    /// Set the admin that controls pause and upgrade. Callable once; the
+    /// admin must authorize the call so nobody else can claim the role.
+    /// Deployments that never call this keep working, but cannot be paused
+    /// or upgraded through this contract.
+    pub fn initialize(env: Env, admin: Address) {
+        if env.storage().instance().has(&DataKey::Admin) {
+            panic!("escrow already initialized");
+        }
+        admin.require_auth();
+        env.storage().instance().set(&DataKey::Admin, &admin);
+        env.storage().instance().set(&DataKey::Paused, &false);
+    }
+
+    /// Admin-only. Blocks `escrow_sbt` and `atomic_release_credentials` until
+    /// `unpause` is called.
+    pub fn pause(env: Env) {
+        require_admin(&env);
+        env.storage().instance().set(&DataKey::Paused, &true);
+    }
+
+    /// Admin-only. Re-enables escrow creation and release.
+    pub fn unpause(env: Env) {
+        require_admin(&env);
+        env.storage().instance().set(&DataKey::Paused, &false);
+    }
+
+    /// Returns whether escrow creation and release are currently paused.
+    pub fn is_paused(env: Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::Paused)
+            .unwrap_or(false)
+    }
+
+    /// Admin-only. Replaces this contract's WASM with `new_wasm_hash`, which
+    /// must already be uploaded to the ledger.
+    pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) {
+        require_admin(&env);
+        env.deployer()
+            .update_current_contract(ContractExecutable::Wasm(new_wasm_hash));
+    }
+}
+
+/// Panics when the contract is paused.
+fn ensure_not_paused(env: &Env) {
+    let paused: bool = env
+        .storage()
+        .instance()
+        .get(&DataKey::Paused)
+        .unwrap_or(false);
+    if paused {
+        panic!("escrow contract is paused");
+    }
+}
+
+/// Requires the stored admin to authorize the call and returns it.
+fn require_admin(env: &Env) -> Address {
+    let admin: Address = env
+        .storage()
+        .instance()
+        .get(&DataKey::Admin)
+        .expect("escrow not initialized");
+    admin.require_auth();
+    admin
 }
 
 #[cfg(test)]
@@ -389,6 +471,78 @@ mod test {
             )
         ];
         assert!(env.events().all() == released);
+    }
+
+    #[test]
+    fn initialize_sets_unpaused_and_rejects_second_call() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let contract_id = env.register_contract(None, EscrowContract);
+        let client = EscrowContractClient::new(&env, &contract_id);
+
+        assert!(!client.is_paused());
+        client.initialize(&admin);
+        assert!(!client.is_paused());
+        assert!(client.try_initialize(&admin).is_err());
+    }
+
+    #[test]
+    fn admin_controls_require_initialization() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, EscrowContract);
+        let client = EscrowContractClient::new(&env, &contract_id);
+        assert!(client.try_pause().is_err());
+        assert!(!client.is_paused());
+    }
+
+    #[test]
+    fn paused_contract_blocks_create_and_release() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_timestamp(100);
+        let admin = Address::generate(&env);
+        let agent = Address::generate(&env);
+        let contract_id = env.register_contract(None, EscrowContract);
+        let client = EscrowContractClient::new(&env, &contract_id);
+        client.initialize(&admin);
+
+        client.pause();
+        assert!(client.is_paused());
+        assert!(client
+            .try_escrow_sbt(&2, &agent, &Bytes::new(&env))
+            .is_err());
+
+        client.unpause();
+        assert!(!client.is_paused());
+        client.escrow_sbt(&1, &agent, &Bytes::new(&env));
+
+        client.pause();
+        let signers: Vec<Address> = Vec::new(&env);
+        assert!(client.try_atomic_release_credentials(&1, &signers).is_err());
+
+        client.unpause();
+        client.atomic_release_credentials(&1, &signers);
+    }
+
+    #[test]
+    fn pause_and_upgrade_require_admin_auth() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let contract_id = env.register_contract(None, EscrowContract);
+        let client = EscrowContractClient::new(&env, &contract_id);
+        client.initialize(&admin);
+
+        // Drop the blanket mock so admin-gated calls carry no authorization.
+        env.mock_auths(&[]);
+        assert!(client.try_pause().is_err());
+        assert!(!client.is_paused());
+        assert!(client.try_unpause().is_err());
+        assert!(client
+            .try_upgrade(&BytesN::from_array(&env, &[0u8; 32]))
+            .is_err());
     }
 
     #[test]
