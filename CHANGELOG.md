@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Add CI guard `scripts/check_datakey_unused.sh` that fails when a `DataKey` variant has no reference (#1075)
 - Implement vault governance features (#615) (#670)
 - Add SLA Monitoring and Reporting (#600) (#662)
 - Automate contract upgrade testing (#661)
@@ -229,6 +230,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 - Verify and enforce playground/production storage isolation
+
+### Removed
+- Remove 18 `DataKey` variants that no code referenced: `VaultMetadata`, `ParentVault`, `PendingMultiSigThreshold`, `CheckInHistory`, `CheckInNonce`, `BeneficiaryIdentityOracle`, `BeneficiaryIdentityVerification`, `BeneficiaryPoolAlloc`, `BeneficiaryVestingCount`, `BeneficiaryAuctionBid`, `BatchFlushInterval`, `BatchLastFlush`, `VaultConfigTemplateCount`, `VaultConfigTemplate`, `VaultTemplateRef`, `MerkleLeaf`, `MerkleLeafCount`, `MerkleRoot` (#1075)
 
 ## [1.0.0] - 2026-06-30
 ### Added

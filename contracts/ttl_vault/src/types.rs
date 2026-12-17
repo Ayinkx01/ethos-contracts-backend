@@ -372,8 +372,6 @@ pub enum DataKey {
     CountdownFired(u64),
     TokenWhitelist(Address),
     WrappedToken(Address),
-    VaultMetadata(u64),
-    ParentVault(u64),
     VaultPasskeys(u64),
     BackupCodes(u64),
     BeneficiaryDelegate(u64),
@@ -403,8 +401,6 @@ pub enum DataKey {
     MultiSigConfig(u64),
     MultiSigProposal(u64, u64),
     MultiSigProposalCount(u64),
-    // Issue #400: pending threshold change (vault_id → PendingThresholdChange)
-    PendingMultiSigThreshold(u64),
     MetadataHistory(u64),
     CustomMetadataHistory(u64),
     OwnerVaultCount(Address),
@@ -412,8 +408,6 @@ pub enum DataKey {
     StateTransitionLog(u64),
     VaultSnapshot(u64, u64),
     VaultSnapshotTimestamps(u64),
-    // Issue #482: TTL prediction history
-    CheckInHistory(u64),
     // Issue #873: individual check-in history entry for paginated access
     CheckInEntry(u64, u32),
     // Issue #873: ring buffer head pointer for check-in history
@@ -421,8 +415,6 @@ pub enum DataKey {
     // Issue #873: number of check-in history entries
     CheckInHistoryLen(u64),
     CheckInStreak(u64),
-    // Issue #481: proof-of-work nonce
-    CheckInNonce(u64),
     // Issue #480: check-in delegates
     CheckInDelegates(u64),
     // Per-delegation nonce to prevent check-in replay attacks
@@ -432,8 +424,6 @@ pub enum DataKey {
     // Issue #499: beneficiary release votes
     ReleaseVotes(u64),
     ReleaseVoteThreshold(u64),
-    BeneficiaryIdentityOracle(u64),
-    BeneficiaryIdentityVerification(u64),
     BeneficiaryReleaseTriggers(u64),
     BeneficiaryTierThreshold(u64, Address),
     BeneficiaryStatusEntry(u64, Address),
@@ -477,13 +467,10 @@ pub enum DataKey {
     TokenRebalance(u64),
     // Issue #529: beneficiary pooling
     BeneficiaryPool(u64),
-    BeneficiaryPoolAlloc(u64),
     // Issue #525: beneficiary vesting schedules
     BeneficiaryVestingSchedule(u64, Address),
-    BeneficiaryVestingCount(u64),
     // Issue #527: beneficiary auctions
     BeneficiaryAuction(u64),
-    BeneficiaryAuctionBid(u64, Address),
     BeneficiaryAuctionCount,
     // Issue #809: two-step protocol configuration
     PendingProtocolConfig,
@@ -562,28 +549,6 @@ pub enum DataKey {
     // ── Issue #563: Cursor-based pagination ────────────────────────────────────
     // (No extra storage keys needed; pagination is computed from existing keys.)
 
-    // ── Issue #562: Check-in batch accumulation ────────────────────────────────
-    /// Configurable interval (seconds) at which the backend flushes accumulated
-    /// batch check-ins.  Stored as a u64 in instance storage.
-    BatchFlushInterval,
-    /// Last timestamp at which a scheduled batch was flushed.
-    BatchLastFlush,
-
-    // ── Issue #561: Data Deduplication ────────────────────────────────────────
-    /// Global counter for vault config templates.
-    VaultConfigTemplateCount,
-    /// template_id → VaultConfigTemplate
-    VaultConfigTemplate(u64),
-    /// vault_id → template_id (0 if not using a template)
-    VaultTemplateRef(u64),
-
-    // ── Issue #560: Merkle tree for vault history ─────────────────────────────
-    /// vault_id, event_index → MerkleLeaf
-    MerkleLeaf(u64, u32),
-    /// vault_id → number of history leaves
-    MerkleLeafCount(u64),
-    /// vault_id → current Merkle root (BytesN<32>)
-    MerkleRoot(u64),
 }
 
 /// Check-in history entry for TTL prediction - Issue #482

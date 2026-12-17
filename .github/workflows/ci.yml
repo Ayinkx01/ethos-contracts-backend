@@ -62,6 +62,10 @@ jobs:
       - name: Check module declarations
         run: scripts/check_module_declarations.sh
 
+      # Issue #1075: fail on DataKey variants that no code references.
+      - name: Check DataKey variants are referenced
+        run: scripts/check_datakey_unused.sh
+
       - name: Build crate
         run: cargo build --package ttl-vault --lib
 
