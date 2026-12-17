@@ -29,7 +29,7 @@ jobs:
       # Pinned (not @stable): see ci.yml for the ethnum/E0512 rationale.
       - uses: dtolnay/rust-toolchain@3f2778ee6a28c53e512b95bbcf7b2120993da70d # 1.96.1
         with:
-          targets: wasm32-unknown-unknown
+          targets: wasm32v1-none
 
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -42,7 +42,7 @@ jobs:
           restore-keys: ${{ runner.os }}-cargo-wasm-
 
       - name: Build contract WASM
-        run: cargo build --package ttl-vault --target wasm32-unknown-unknown --release
+        run: cargo build --package ttl-vault --target wasm32v1-none --release
 
       - name: Install Stellar CLI
         run: |
@@ -105,7 +105,7 @@ jobs:
           CONTRACT_ID=""
           for attempt in 1 2 3; do
             if CONTRACT_ID=$(stellar contract deploy \
-              --wasm target/wasm32-unknown-unknown/release/ttl_vault.wasm \
+              --wasm target/wasm32v1-none/release/ttl_vault.wasm \
               --source "smoke-admin-${KEY_SUFFIX}" \
               --network testnet); then
               break
