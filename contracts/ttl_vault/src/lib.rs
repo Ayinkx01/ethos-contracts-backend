@@ -224,6 +224,8 @@ mod beneficiary_vesting_auction_tests;
 #[cfg(test)]
 mod beneficiary_vesting_tests;
 #[cfg(test)]
+mod beneficiary_auction_escrow_tests;
+#[cfg(test)]
 mod beneficiary_bps_total_tests;
 #[cfg(test)]
 mod bps_invariant_tests;
@@ -649,6 +651,8 @@ pub enum ContractError {
     RecoveryRequestExpired = 176,
     RecoveryAlreadyCompleted = 177,
     InvalidRecoveryState = 178,
+    // Beneficiary auction: finalize_beneficiary_auction may only settle once.
+    AuctionAlreadyFinalized = 179,
 }
 
 #[contract]

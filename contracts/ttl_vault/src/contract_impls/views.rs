@@ -954,9 +954,16 @@ impl TtlVaultContract {
             return Err(ContractError::AuctionEnded);
         }
 
-        if bid_amount < auction.minimum_bid {
+        if bid_amount <= 0 || bid_amount < auction.minimum_bid {
             return Err(ContractError::InvalidAmount);
         }
+
+        // Escrow the bid up front so that a winner can be charged and losing
+        // bidders can be refunded at finalization. A bid the bidder cannot
+        // fund fails the transfer and reverts the whole call.
+        let vault = Self::load_vault(&env, vault_id);
+        let token_client = token::Client::new(&env, &vault.token_address);
+        token_client.transfer(&bidder, &env.current_contract_address(), &bid_amount);
 
         let bid = BeneficiaryAuctionBid {
             auction_id: auction.auction_id,
@@ -1009,6 +1016,10 @@ impl TtlVaultContract {
         if now < auction.end_time {
             return Err(ContractError::AuctionNotEnded);
         }
+        // Finalizing twice would pay the winner and refund the losers again.
+        if auction.finalized {
+            return Err(ContractError::AuctionAlreadyFinalized);
+        }
 
         if auction.bids.is_empty() {
             auction.finalized = true;
@@ -1035,6 +1046,20 @@ impl TtlVaultContract {
             .clone();
         auction.winner = Some(winner.clone());
         auction.finalized = true;
+
+        // Settle escrow: the winning bid is paid to the vault owner, every other
+        // bid is refunded to its bidder.
+        let vault = Self::load_vault(&env, vault_id);
+        let token_client = token::Client::new(&env, &vault.token_address);
+        let contract_address = env.current_contract_address();
+        for (idx, bid) in auction.bids.iter().enumerate() {
+            let recipient = if idx == winner_idx {
+                vault.owner.clone()
+            } else {
+                bid.bidder.clone()
+            };
+            token_client.transfer(&contract_address, &recipient, &bid.bid_amount);
+        }
 
         env.storage()
             .persistent()
