@@ -126,6 +126,8 @@ pub enum SbtError {
     TooManyComponents = 30,
     /// The composition graph exceeds the maximum nesting depth (issue #782).
     CompositionTooDeep = 31,
+    /// A composition component list references the SBT itself or forms a cycle.
+    InvalidCompositionGraph = 32,
 }
 
 /// Storage key discriminants. All per-token state is keyed by `sbt_id`.
@@ -461,7 +463,7 @@ impl SbtContract {
         // Validate fractions sum to 10000 basis points
         let mut total: u64 = 0;
         for fraction in fractions.iter() {
-            total = total.saturating_add(*fraction);
+            total = total.saturating_add(fraction);
         }
         if total != TOTAL_BASIS_POINTS {
             panic_with_error!(&env, SbtError::InvalidFractionSum);
@@ -483,7 +485,7 @@ impl SbtContract {
             let history_entry = OwnershipHistoryEntry {
                 sbt_id,
                 holder: holder.clone(),
-                fraction: *fraction,
+                fraction: fraction,
                 action: OwnershipAction::Created,
                 at: env.ledger().timestamp(),
             };
@@ -700,7 +702,7 @@ impl SbtContract {
             panic_with_error!(&env, SbtError::TooManyComponents);
         }
         for component_id in component_ids.iter() {
-            Self::load_owner(&env, *component_id);
+            Self::load_owner(&env, component_id);
         }
         env.storage().persistent().set(
             &DataKey::CompositionComponents(sbt_id),
@@ -943,7 +945,7 @@ impl SbtContract {
         Self::load_owner(&env, sbt_id);
 
         // A fractionally-owned SBT has no single holder to reassign.
-        if Self::is_fractional(&env, sbt_id) {
+        if Self::is_fractional(env.clone(), sbt_id) {
             panic_with_error!(&env, SbtError::FractionalOwnershipExists);
         }
 
@@ -1046,7 +1048,7 @@ impl SbtContract {
         let mut visited = Map::new(env);
         let mut pending = Vec::new(env);
         for root in roots.iter() {
-            pending.push_back(*root);
+            pending.push_back(root);
         }
         let mut steps = 0u32;
         while let Some(current) = pending.pop_back() {
@@ -1065,7 +1067,7 @@ impl SbtContract {
                 &DataKey::CompositionComponents(current),
             ) {
                 for component in components.component_ids.iter() {
-                    pending.push_back(*component);
+                    pending.push_back(component);
                 }
             }
         }
@@ -1087,9 +1089,9 @@ impl SbtContract {
             &DataKey::CompositionComponents(current),
         ) {
             for component in components.component_ids.iter() {
-                Self::load_owner(env, *component);
-                resolved.push_back(*component);
-                Self::resolve_composition_inner(env, *component, depth + 1, visited, resolved);
+                Self::load_owner(env, component);
+                resolved.push_back(component);
+                Self::resolve_composition_inner(env, component, depth + 1, visited, resolved);
             }
         }
     }
