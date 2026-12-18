@@ -127,6 +127,48 @@ error:
 - A successful verification clears both the failure count and the backoff
   window for that IP.
 
+## Metrics Endpoint Access Control
+
+`/metrics` exposes request counts, latency histograms, and internal route
+names. It is **not** served on the public application router; it is bound to a
+separate internal listener (or, where a separate listener is not available,
+requires a bearer token via the `METRICS_TOKEN` environment variable). Scrapes
+without valid credentials are rejected with `401 Unauthorized`.
+
+**Scrape configuration** (Prometheus):
+
+```yaml
+scrape_configs:
+  - job_name: 'backend-metrics'
+    metrics_path: '/metrics'
+    # Internal listener (preferred): scrape the internal address only.
+    static_configs:
+      - targets: ['127.0.0.1:9090']
+    # If using the token-protected route instead:
+    # authorization:
+    #   type: Bearer
+    #   credentials_file: /etc/prometheus/metrics_token
+```
+
+Operators must ensure the internal listener is not exposed outside the
+cluster/host network, and that `METRICS_TOKEN` (when used) is rotated and
+stored in a secret manager rather than in source control.
+
+## SQL Query Parameter Binding Policy
+
+All SQL queries must bind user- or configuration-supplied values as query
+parameters (`?` placeholders with `sqlx`/`rusqlite` bindings). Building SQL
+with `format!`, string concatenation, or interpolation is forbidden — even for
+values that are numeric today — because it invites injection as the code
+changes.
+
+- **Lint/review rule**: `format!` (and `concat!`/`+`) must not appear in any
+  string passed to a SQL execution function. Reviewers reject any PR that
+  introduces it; CI greps for `format!` in SQL contexts as a backstop.
+- **Retention log queries**: the retention deletion log queries in
+  `backend/src/db.rs` previously built `LIMIT {limit}` with `format!`. They now
+  bind `limit` as a query parameter in both queries.
+
 ## Audit Status
 
 Not yet audited. Community review welcome.

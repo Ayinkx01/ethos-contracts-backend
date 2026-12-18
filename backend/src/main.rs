@@ -154,6 +154,7 @@ mod http_duration_metrics_tests {
             .oneshot(
                 Request::builder()
                     .uri("/metrics")
+                    .header("authorization", "Bearer test-metrics-token")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -272,6 +273,70 @@ async fn metrics_handler(State(state): State<AppState>) -> String {
     out
 }
 
+/// Token required to scrape `/metrics` (#1134).
+///
+/// Configured via `METRICS_AUTH_TOKEN`. When unset, `/metrics` is disabled
+/// (all scrapes are rejected) so metrics are never exposed unauthenticated.
+fn metrics_auth_token() -> Option<String> {
+    std::env::var("METRICS_AUTH_TOKEN")
+        .ok()
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty())
+}
+
+/// Middleware guarding `/metrics` with a bearer token (#1134).
+///
+/// Accepts `Authorization: Bearer <token>` or `X-Metrics-Token: <token>`.
+/// Rejects unauthenticated scrapes with `401 Unauthorized`.
+async fn metrics_auth_middleware(request: Request<Body>, next: Next) -> Response {
+    let Some(expected) = metrics_auth_token() else {
+        return Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .body(Body::from("metrics endpoint is not configured\n"))
+            .unwrap();
+    };
+
+    let provided = request
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(|token| token.trim().to_string())
+        .or_else(|| {
+            request
+                .headers()
+                .get("x-metrics-token")
+                .and_then(|value| value.to_str().ok())
+                .map(|token| token.trim().to_string())
+        });
+
+    let authorized = provided
+        .as_deref()
+        .is_some_and(|token| constant_time_eq(token.as_bytes(), expected.as_bytes()));
+
+    if !authorized {
+        return Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .header(axum::http::header::WWW_AUTHENTICATE, "Bearer")
+            .body(Body::from("unauthorized\n"))
+            .unwrap();
+    }
+
+    next.run(request).await
+}
+
+/// Constant-time byte comparison to avoid leaking the metrics token via timing.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 async fn consensus_health_handler(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
@@ -348,7 +413,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/health", get(health_handler))
         .route("/health/consensus", get(consensus_health_handler))
         .route("/ready", get(ready_handler))
-        .route("/metrics", get(metrics_handler))
+        // ── Metrics (#1134) ─────────────────────────────────────────────────
+        // Protected by bearer-token auth; unauthenticated scrapes get 401.
+        .merge(
+            Router::new()
+                .route("/metrics", get(metrics_handler))
+                .layer(axum::middleware::from_fn(metrics_auth_middleware)),
+        )
         .route("/auth/revoke", post(revoke_token))
         .route(
             "/api/notifications/register",
@@ -1106,6 +1177,43 @@ mod playground_route_tests {
         let html = std::str::from_utf8(&body).unwrap();
         assert!(html.contains("Ethos-Protocol"));
         assert!(html.contains("Release Simulator"));
+    }
+
+    #[tokio::test]
+    async fn metrics_rejects_unauthenticated_scrape() {
+        let state = AppState::for_tests();
+        let app = build_router(state);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn metrics_rejects_wrong_token() {
+        let state = AppState::for_tests();
+        let app = build_router(state);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .header("authorization", "Bearer definitely-wrong")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

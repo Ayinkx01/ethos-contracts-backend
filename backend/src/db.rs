@@ -1524,6 +1524,32 @@ impl Db {
                     ON captcha_ip_events(occurred_at);
                 ",
             ),
+            (
+                "21",
+                r"
+                -- #1131: Leading-column indexes on vault_id for tables that
+                -- previously had no index with vault_id as the leading column,
+                -- so per-vault lookups no longer scan the whole table.
+                CREATE INDEX IF NOT EXISTS idx_reminder_preferences_vault_id
+                    ON reminder_preferences(vault_id);
+                CREATE INDEX IF NOT EXISTS idx_ttl_insurance_policies_vault_id
+                    ON ttl_insurance_policies(vault_id);
+                CREATE INDEX IF NOT EXISTS idx_two_factor_config_vault_id
+                    ON two_factor_config(vault_id);
+                CREATE INDEX IF NOT EXISTS idx_vault_subscriptions_vault_id
+                    ON vault_subscriptions(vault_id);
+                CREATE INDEX IF NOT EXISTS idx_conflict_resolutions_vault_id
+                    ON conflict_resolutions(vault_id);
+                CREATE INDEX IF NOT EXISTS idx_full_text_search_index_vault_id
+                    ON full_text_search_index(vault_id);
+                CREATE INDEX IF NOT EXISTS idx_snapshots_vault_id
+                    ON snapshots(vault_id);
+                CREATE INDEX IF NOT EXISTS idx_vault_metadata_vault_id
+                    ON vault_metadata(vault_id);
+                CREATE INDEX IF NOT EXISTS idx_user_presence_vault_id
+                    ON user_presence(vault_id);
+                ",
+            ),
         ];
 
         for (version, sql) in MIGRATIONS {
@@ -1647,6 +1673,20 @@ impl Db {
                 DROP INDEX IF EXISTS idx_vaults_owner_status;
                 DROP INDEX IF EXISTS idx_vaults_status;
                 DROP INDEX IF EXISTS idx_vaults_owner;
+                ",
+            ),
+            (
+                "21",
+                r"
+                DROP INDEX IF EXISTS idx_user_presence_vault_id;
+                DROP INDEX IF EXISTS idx_vault_metadata_vault_id;
+                DROP INDEX IF EXISTS idx_snapshots_vault_id;
+                DROP INDEX IF EXISTS idx_full_text_search_index_vault_id;
+                DROP INDEX IF EXISTS idx_conflict_resolutions_vault_id;
+                DROP INDEX IF EXISTS idx_vault_subscriptions_vault_id;
+                DROP INDEX IF EXISTS idx_two_factor_config_vault_id;
+                DROP INDEX IF EXISTS idx_ttl_insurance_policies_vault_id;
+                DROP INDEX IF EXISTS idx_reminder_preferences_vault_id;
                 ",
             ),
         ];
@@ -4248,5 +4288,55 @@ mod retention_tests {
         assert!(db.get_tenant("t1").unwrap().is_none());
         assert!(db.get_tenant_vaults("t1").unwrap().is_empty());
         assert_eq!(db.offboard_tenant("t1").unwrap(), 0);
+    }
+
+    #[test]
+    fn vault_id_indexes_exist_for_all_nine_tables() {
+        let db = open_db();
+        let conn = db.reader();
+        let expected = [
+            ("reminder_preferences", "idx_reminder_preferences_vault_id"),
+            ("ttl_insurance_policies", "idx_ttl_insurance_policies_vault_id"),
+            ("two_factor_config", "idx_two_factor_config_vault_id"),
+            ("vault_subscriptions", "idx_vault_subscriptions_vault_id"),
+            ("conflict_resolutions", "idx_conflict_resolutions_vault_id"),
+            ("full_text_search_index", "idx_full_text_search_index_vault_id"),
+            ("snapshots", "idx_snapshots_vault_id"),
+            ("vault_metadata", "idx_vault_metadata_vault_id"),
+            ("user_presence", "idx_user_presence_vault_id"),
+        ];
+        for (table, index) in expected {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    params![index],
+                    |_| Ok(true),
+                )
+                .unwrap_or(false);
+            assert!(exists, "missing index {index} on {table}");
+
+            // Confirm the index has vault_id as its leading column.
+            let mut stmt = conn
+                .prepare(&format!("PRAGMA index_info({index})"))
+                .expect("prepare index_info");
+            let leading: String = stmt
+                .query_row([], |r| r.get::<_, String>(2))
+                .expect("read leading index column");
+            assert_eq!(leading, "vault_id", "index {index} must lead with vault_id");
+
+            // Confirm the query planner uses the index for a per-vault lookup.
+            let mut plan_stmt = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN SELECT * FROM {table} WHERE vault_id = ?1"))
+                .expect("prepare explain query plan");
+            let plan: Vec<String> = plan_stmt
+                .query_map(params!["v1"], |r| r.get::<_, String>(3))
+                .expect("query plan")
+                .map(|r| r.expect("plan row"))
+                .collect();
+            assert!(
+                plan.iter().any(|p| p.contains(index)),
+                "query plan for {table} did not use {index}: {plan:?}"
+            );
+        }
     }
 }
