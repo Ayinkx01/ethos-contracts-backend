@@ -175,18 +175,37 @@ mod http_duration_metrics_tests {
     }
 }
 
-fn build_cors_layer() -> CorsLayer {
+/// Parse a comma-separated `ALLOWED_ORIGINS` value into CORS origins (#1126).
+///
+/// Every non-empty entry must parse as a valid `HeaderValue`; a malformed
+/// entry returns an error instead of being silently dropped.
+fn parse_allowed_origins(raw: &str) -> Result<Vec<HeaderValue>, String> {
+    let mut origins = Vec::new();
+    for entry in raw.split(',') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let value: HeaderValue = trimmed
+            .parse()
+            .map_err(|err| format!("invalid ALLOWED_ORIGINS entry {trimmed:?}: {err}"))?;
+        origins.push(value);
+    }
+    Ok(origins)
+}
+
+fn build_cors_layer() -> Result<CorsLayer, String> {
     let allowed_origins = std::env::var("ALLOWED_ORIGINS").unwrap_or_default();
     if allowed_origins.is_empty() {
-        return CorsLayer::new();
+        return Ok(CorsLayer::new());
     }
 
-    let origins: Vec<HeaderValue> = allowed_origins
-        .split(',')
-        .filter_map(|s| s.trim().parse().ok())
-        .collect();
+    let origins = parse_allowed_origins(&allowed_origins)?;
+    for origin in &origins {
+        tracing::info!(origin = ?origin, "accepted CORS origin");
+    }
 
-    CorsLayer::new()
+    Ok(CorsLayer::new()
         .allow_origin(origins)
         .allow_methods([
             Method::GET,
@@ -195,7 +214,7 @@ fn build_cors_layer() -> CorsLayer {
             Method::DELETE,
             Method::OPTIONS,
         ])
-        .allow_headers(tower_http::cors::Any)
+        .allow_headers(tower_http::cors::Any))
 }
 
 /// Records every HTTP request's duration into the
@@ -537,7 +556,10 @@ pub fn build_router(state: AppState) -> Router {
         // Feeds `ethos_protocol_http_request_duration_seconds` used by the
         // EthosHighApiLatencyP99 alert and the latency dashboards.
         .layer(axum::middleware::from_fn(http_duration_middleware))
-        .layer(build_cors_layer())
+        .layer(build_cors_layer().unwrap_or_else(|err| {
+            tracing::error!("{err}");
+            std::process::exit(1);
+        }))
         .with_state(state)
 }
 
@@ -933,6 +955,22 @@ async fn main() {
         .with_state(webauthn_state);
 
     // ── Issue #590: Alert Rules for Critical Events ───────────────────────────
+    // #1123/#1124/#1125: build the shared timeout-bounded HTTP client, the
+    // runtime-owned delivery channel and the dead-letter state once at startup.
+    let alert_http_client = ethos_protocol_backend::alert_rules::build_alert_http_client();
+    let (alert_delivery_tx, alert_delivery_rx) =
+        ethos_protocol_backend::alert_rules::alert_delivery_channel();
+    let alert_dlq = Arc::new(ethos_protocol_backend::alert_rules::AlertDeadLetterStore::new());
+    ethos_protocol_backend::alert_rules::install_alert_delivery_runtime(
+        Arc::clone(&alert_http_client),
+        alert_delivery_tx,
+        Arc::clone(&alert_dlq),
+    );
+    tokio::spawn(ethos_protocol_backend::alert_rules::run_alert_delivery_worker(
+        alert_delivery_rx,
+        Arc::clone(&alert_http_client),
+        Arc::clone(&alert_dlq),
+    ));
     let alert_rules_state = Arc::new(AlertRulesState::new());
     // Built but not mounted yet (see the `.merge` list below); the explicit
     // type keeps the unmounted router compiling.
@@ -1080,6 +1118,27 @@ async fn main() {
     )
     .await
     .unwrap();
+}
+
+#[cfg(test)]
+mod cors_origin_tests {
+    use super::*;
+
+    #[test]
+    fn malformed_allowed_origin_returns_error() {
+        let result = parse_allowed_origins("https://good.example.com,not a valid origin");
+        assert!(
+            result.is_err(),
+            "expected malformed origin to be rejected, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn valid_allowed_origins_are_parsed() {
+        let origins = parse_allowed_origins("https://a.example.com, https://b.example.com")
+            .expect("valid origins should parse");
+        assert_eq!(origins.len(), 2);
+    }
 }
 
 #[cfg(test)]
