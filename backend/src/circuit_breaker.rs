@@ -9,10 +9,12 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+
+use crate::clock::{Clock, SystemClock};
 
 /// The three states of a circuit breaker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,6 +138,7 @@ impl Drop for CallPermit<'_> {
 pub struct CircuitBreaker {
     name: String,
     config: CircuitBreakerConfig,
+    clock: Arc<dyn Clock>,
     state: AtomicU8,
     consecutive_failures: AtomicU64,
     consecutive_successes: AtomicU64,
@@ -145,8 +148,7 @@ pub struct CircuitBreaker {
     successes_total: AtomicU64,
     state_transitions_total: AtomicU64,
     half_open_active: AtomicU64,
-    opened_at: Mutex<Option<Instant>>,
-    opened_at_wall: Mutex<Option<DateTime<Utc>>>,
+    opened_at: Mutex<Option<DateTime<Utc>>>,
     events: Mutex<Vec<StateChangeEvent>>,
 }
 
@@ -170,9 +172,19 @@ impl<E: std::fmt::Display> std::fmt::Display for CircuitBreakerError<E> {
 
 impl CircuitBreaker {
     pub fn new(name: impl Into<String>, config: CircuitBreakerConfig) -> Self {
+        Self::with_clock(name, config, Arc::new(SystemClock))
+    }
+
+    /// Construct a breaker driven by an injected clock (see issue #731/#1146).
+    pub fn with_clock(
+        name: impl Into<String>,
+        config: CircuitBreakerConfig,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
         Self {
             name: name.into(),
             config,
+            clock,
             state: AtomicU8::new(CircuitState::Closed.as_code()),
             consecutive_failures: AtomicU64::new(0),
             consecutive_successes: AtomicU64::new(0),
@@ -183,8 +195,19 @@ impl CircuitBreaker {
             state_transitions_total: AtomicU64::new(0),
             half_open_active: AtomicU64::new(0),
             opened_at: Mutex::new(None),
-            opened_at_wall: Mutex::new(None),
             events: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Whether the breaker has been open for at least `open_duration`.
+    fn open_duration_elapsed(&self) -> bool {
+        let opened = *self.opened_at.lock().unwrap_or_else(|p| p.into_inner());
+        match opened {
+            Some(at) => {
+                let elapsed = self.clock.now().signed_duration_since(at);
+                elapsed >= chrono::Duration::from_std(self.config.open_duration).unwrap_or(chrono::Duration::MAX)
+            }
+            None => true,
         }
     }
 
@@ -270,13 +293,7 @@ impl CircuitBreaker {
                 self.half_open_active.load(Ordering::Acquire) < cap
             }
             CircuitState::Open => {
-                let elapsed = self
-                    .opened_at
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .map(|at| at.elapsed() >= self.config.open_duration)
-                    .unwrap_or(true);
-                if elapsed {
+                if self.open_duration_elapsed() {
                     self.transition(CircuitState::HalfOpen, "open_duration elapsed, probing");
                     let cap = u64::from(self.config.half_open_max_requests.max(1));
                     self.half_open_active.load(Ordering::Acquire) < cap
@@ -291,13 +308,7 @@ impl CircuitBreaker {
         match self.state() {
             CircuitState::Closed => Some(CallPermit(None)),
             CircuitState::Open => {
-                let elapsed = self
-                    .opened_at
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .map(|at| at.elapsed() >= self.config.open_duration)
-                    .unwrap_or(true);
-                if elapsed {
+                if self.open_duration_elapsed() {
                     self.transition(CircuitState::HalfOpen, "open_duration elapsed, probing");
                     self.try_acquire_half_open_permit()
                 } else {
@@ -372,19 +383,11 @@ impl CircuitBreaker {
         self.state_transitions_total.fetch_add(1, Ordering::Relaxed);
 
         if to == CircuitState::Open {
-            *self.opened_at.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
-            *self
-                .opened_at_wall
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = Some(Utc::now());
+            *self.opened_at.lock().unwrap_or_else(|p| p.into_inner()) = Some(self.clock.now());
             self.half_open_active.store(0, Ordering::Release);
         }
         if to == CircuitState::Closed {
             *self.opened_at.lock().unwrap_or_else(|p| p.into_inner()) = None;
-            *self
-                .opened_at_wall
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = None;
             self.consecutive_failures.store(0, Ordering::Relaxed);
             self.half_open_active.store(0, Ordering::Release);
         }
@@ -393,7 +396,7 @@ impl CircuitBreaker {
             breaker: self.name.clone(),
             from,
             to,
-            at: Utc::now(),
+            at: self.clock.now(),
             reason: reason.to_string(),
         };
 
@@ -417,17 +420,18 @@ impl CircuitBreaker {
         CircuitBreakerSnapshot {
             name: self.name.clone(),
             state: self.state(),
-            consecutive_failures: self.consecutive_failures.load(Ordering::Relaxed) as u32,
-            consecutive_successes: self.consecutive_successes.load(Ordering::Relaxed) as u32,
+            consecutive_failures: u32::try_from(self.consecutive_failures.load(Ordering::Relaxed))
+                .unwrap_or(u32::MAX),
+            consecutive_successes: u32::try_from(
+                self.consecutive_successes.load(Ordering::Relaxed),
+            )
+            .unwrap_or(u32::MAX),
             calls_allowed_total: self.calls_allowed_total.load(Ordering::Relaxed),
             calls_rejected_total: self.calls_rejected_total.load(Ordering::Relaxed),
             failures_total: self.failures_total.load(Ordering::Relaxed),
             successes_total: self.successes_total.load(Ordering::Relaxed),
             state_transitions_total: self.state_transitions_total.load(Ordering::Relaxed),
-            opened_at: *self
-                .opened_at_wall
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()),
+            opened_at: *self.opened_at.lock().unwrap_or_else(|p| p.into_inner()),
         }
     }
 
@@ -549,9 +553,15 @@ impl CircuitBreaker {
                 .opened_at
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .map(|at| at.elapsed().as_secs())
+                .map(|at| {
+                    self.clock
+                        .now()
+                        .signed_duration_since(at)
+                        .num_seconds()
+                        .max(0)
+                })
                 .unwrap_or(0);
-            let severity = if open_secs > self.config.open_duration.as_secs() * 4 {
+            let severity = if open_secs > self.config.open_duration.as_secs().saturating_mul(4) {
                 AlertSeverity::Critical
             } else {
                 AlertSeverity::Warning
@@ -596,6 +606,15 @@ impl CircuitBreakerRegistry {
     }
 
     pub fn get_or_create(&self, name: &str, config: CircuitBreakerConfig) -> Arc<CircuitBreaker> {
+        self.get_or_create_with_clock(name, config, Arc::new(SystemClock))
+    }
+
+    pub fn get_or_create_with_clock(
+        &self,
+        name: &str,
+        config: CircuitBreakerConfig,
+        clock: Arc<dyn Clock>,
+    ) -> Arc<CircuitBreaker> {
         if let Some(existing) = self
             .breakers
             .read()
@@ -608,7 +627,7 @@ impl CircuitBreakerRegistry {
         Arc::clone(
             breakers
                 .entry(name.to_string())
-                .or_insert_with(|| Arc::new(CircuitBreaker::new(name, config))),
+                .or_insert_with(|| Arc::new(CircuitBreaker::with_clock(name, config, clock))),
         )
     }
 
@@ -644,15 +663,21 @@ impl CircuitBreakerRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::FakeClock;
+
+    fn fake_clock() -> Arc<FakeClock> {
+        Arc::new(FakeClock::new(Utc::now()))
+    }
 
     #[test]
     fn circuit_breaker_recovers_poisoned_event_lock() {
-        let cb = CircuitBreaker::new(
+        let cb = CircuitBreaker::with_clock(
             "test",
             CircuitBreakerConfig {
                 failure_threshold: 1,
                 ..CircuitBreakerConfig::default()
             },
+            fake_clock(),
         );
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = cb.events.lock().unwrap_or_else(|p| p.into_inner());
@@ -706,14 +731,16 @@ mod tests {
         let cfg = CircuitBreakerConfig {
             failure_threshold: 1,
             success_threshold: 2,
-            open_duration: Duration::from_millis(0),
+            open_duration: Duration::from_secs(30),
             ..CircuitBreakerConfig::default()
         };
-        let cb = CircuitBreaker::new("test", cfg);
+        let clock = fake_clock();
+        let cb = CircuitBreaker::with_clock("test", cfg, Arc::clone(&clock) as Arc<dyn Clock>);
         let _ = cb.call(err_call);
         assert_eq!(cb.state(), CircuitState::Open);
 
-        // open_duration is 0, so the very next call attempt probes half-open.
+        // Advance past the open duration so the next call probes half-open.
+        clock.advance(Duration::from_secs(31));
         assert!(cb.call(ok_call).is_ok());
         assert_eq!(cb.state(), CircuitState::HalfOpen);
         assert!(cb.call(ok_call).is_ok());
@@ -725,13 +752,15 @@ mod tests {
         let cfg = CircuitBreakerConfig {
             failure_threshold: 1,
             success_threshold: 2,
-            open_duration: Duration::from_millis(0),
+            open_duration: Duration::from_secs(30),
             ..CircuitBreakerConfig::default()
         };
-        let cb = CircuitBreaker::new("test", cfg);
+        let clock = fake_clock();
+        let cb = CircuitBreaker::with_clock("test", cfg, Arc::clone(&clock) as Arc<dyn Clock>);
         let _ = cb.call(err_call);
         assert_eq!(cb.state(), CircuitState::Open);
 
+        clock.advance(Duration::from_secs(31));
         let _ = cb.call(err_call);
         assert_eq!(cb.state(), CircuitState::Open);
     }
@@ -741,10 +770,15 @@ mod tests {
         let cfg = CircuitBreakerConfig {
             failure_threshold: 1,
             success_threshold: 1,
-            open_duration: Duration::from_millis(1),
+            open_duration: Duration::from_secs(1),
             half_open_max_requests: 1,
         };
-        let cb = CircuitBreaker::new("redis-cache", cfg);
+        let clock = fake_clock();
+        let cb = CircuitBreaker::with_clock(
+            "redis-cache",
+            cfg,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        );
 
         let _ = cb.call(err_call);
         assert_eq!(cb.state(), CircuitState::Open);
@@ -821,14 +855,20 @@ mod tests {
         let cfg = CircuitBreakerConfig {
             failure_threshold: 1,
             success_threshold: 2,
-            open_duration: Duration::from_millis(0),
+            open_duration: Duration::from_secs(30),
             half_open_max_requests: 1,
         };
-        let cb = Arc::new(CircuitBreaker::new("test-capping", cfg));
+        let clock = fake_clock();
+        let cb = Arc::new(CircuitBreaker::with_clock(
+            "test-capping",
+            cfg,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        ));
 
         // Trip open
         let _ = cb.call(err_call);
         assert_eq!(cb.state(), CircuitState::Open);
+        clock.advance(Duration::from_secs(31));
 
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
@@ -872,12 +912,18 @@ mod tests {
         let cfg = CircuitBreakerConfig {
             failure_threshold: 1,
             success_threshold: 3,
-            open_duration: Duration::from_millis(0),
+            open_duration: Duration::from_secs(30),
             half_open_max_requests: 2,
         };
-        let cb = Arc::new(CircuitBreaker::new("test-capping-2", cfg));
+        let clock = fake_clock();
+        let cb = Arc::new(CircuitBreaker::with_clock(
+            "test-capping-2",
+            cfg,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        ));
         let _ = cb.call(err_call);
         assert_eq!(cb.state(), CircuitState::Open);
+        clock.advance(Duration::from_secs(31));
 
         let (t1_in, t1_wait) = (mpsc::channel(), mpsc::channel());
         let (t2_in, t2_wait) = (mpsc::channel(), mpsc::channel());

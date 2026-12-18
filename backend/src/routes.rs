@@ -3,6 +3,7 @@
 // main.rs::build_router), except `unsubscribe`, which is documented in
 // docs/backend-api.md as a live endpoint but is not currently wired up there.
 // None of these bodies await anything today, but the signature is fixed by axum.
+// #1144: justification recorded above; the suppression is still required.
 #![allow(clippy::unused_async)]
 
 use std::sync::Arc;

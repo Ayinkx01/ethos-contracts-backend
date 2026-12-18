@@ -1,3 +1,14 @@
+// #1143: this module defines money (`i128` balances/amounts) and time
+// (`DateTime<Utc>`, TTL seconds) fields, so the lossy-cast lints are enabled
+// here. Any future `as` cast to an integer type must be justified as provably
+// in-range or replaced with `try_from(...).map_err(...)`.
+#![deny(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_lossless
+)]
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 

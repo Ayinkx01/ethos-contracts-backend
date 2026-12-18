@@ -1,3 +1,9 @@
+#![deny(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap
+)]
+
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -248,7 +254,20 @@ fn extend_ttl_for_inactive_owners(db: &Arc<Db>) {
         };
 
         let inactive_for = now.signed_duration_since(last_active).num_seconds();
-        if inactive_for < policy.inactivity_threshold_seconds.cast_signed() {
+        // `inactivity_threshold_seconds` is a `u64`; convert to `i64` fallibly
+        // rather than wrapping silently when the threshold exceeds `i64::MAX`.
+        let threshold = match i64::try_from(policy.inactivity_threshold_seconds) {
+            Ok(v) => v,
+            Err(_) => {
+                tracing::warn!(
+                    vault_id = policy.vault_id,
+                    threshold = policy.inactivity_threshold_seconds,
+                    "inactivity threshold exceeds i64::MAX; skipping policy"
+                );
+                continue;
+            }
+        };
+        if inactive_for < threshold {
             continue;
         }
 
@@ -279,6 +298,13 @@ fn extend_ttl_for_inactive_owners(db: &Arc<Db>) {
 /// Replace with a Stellar RPC call to `get_ttl_remaining`.
 fn fetch_ttl_remaining(_vault_id: u64) -> u32 {
     u32::MAX
+}
+
+/// Fallible conversion helper used by the scheduler when a `u64` value must be
+/// narrowed into a `u32` (e.g. TTL hours reported by an RPC call).
+#[allow(dead_code)]
+fn u64_to_u32(value: u64) -> Result<u32, std::num::TryFromIntError> {
+    u32::try_from(value)
 }
 
 /// Stub: dispatches a reminder via the given channel.
@@ -383,4 +409,23 @@ fn run_consistency_check(db: &Arc<Db>) {
         failed = report.failed_checks,
         "consistency check job completed"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::Clock;
+
+    #[test]
+    fn heartbeat_records_timestamp() {
+        let clock = Clock::fixed(Utc::now());
+        record_heartbeat(clock.now());
+        assert_eq!(last_heartbeat(), clock.now().timestamp());
+    }
+
+    #[test]
+    fn u64_to_u32_rejects_overflow() {
+        assert_eq!(u64_to_u32(42).unwrap(), 42);
+        assert!(u64_to_u32(u64::from(u32::MAX) + 1).is_err());
+    }
 }

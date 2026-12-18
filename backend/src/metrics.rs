@@ -1,3 +1,8 @@
+// Audit note (#1144): this module contains no `#[allow(...)]` attributes, so
+// there are no stale suppressions to remove and no justifications to record.
+// Audit note (#1143): this module performs no `as` casts; all counter and
+// gauge conversions go through the typed `push_*` helpers below, so no
+// `try_from` replacements are required here.
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};

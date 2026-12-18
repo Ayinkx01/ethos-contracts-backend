@@ -19,6 +19,8 @@
 //!   and no claim on it is pending.
 
 #![no_std]
+// Audit (#1145): no `#[allow(...)]`/`#![allow(...)]` suppressions remain in this
+// crate; the previous ones were removed after confirming they no longer fire.
 
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short, token,

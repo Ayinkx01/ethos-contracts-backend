@@ -79,6 +79,11 @@ pub enum AppError {
     /// JSON body shape (e.g. from `audit::authorize_admin`); rendered as-is.
     #[error("{}", .0.message)]
     Api(ApiError),
+    /// A numeric conversion (e.g. `i64` -> `u32` via `try_from`) failed
+    /// because the value was out of range. Surfaced as a 500 rather than
+    /// silently truncating or wrapping.
+    #[error("numeric conversion error: {0}")]
+    NumericConversion(String),
 }
 
 impl From<ApiError> for AppError {
@@ -104,6 +109,7 @@ impl IntoResponse for AppError {
             AppError::TwoFactorNotEnabled => (StatusCode::BAD_REQUEST, "two_factor_not_enabled"),
             AppError::TooManyRequests(_) => (StatusCode::TOO_MANY_REQUESTS, "too_many_requests"),
             AppError::LockPoisoned => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+            AppError::NumericConversion(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
             AppError::Api(_) => unreachable!("handled above"),
         };
         ApiError::new(status, code, self.to_string()).into_response()

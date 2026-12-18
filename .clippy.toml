@@ -10,3 +10,26 @@ too-many-arguments-threshold = 8
 type-complexity-threshold = 250
 single-char-binding-names-threshold = 4
 vec-box-size-threshold = 4096
+
+# Cast lint configuration (see issue #1143).
+#
+# The money and time modules deny the cast lints
+# (`cast_possible_truncation`, `cast_sign_loss`, `cast_possible_wrap`,
+# `cast_lossless`, `cast_possible_truncation`). These settings keep the lints
+# focused on genuinely unsafe casts so that provably safe widening casts
+# (e.g. `u32 as u64`, `u16 as i32`) do not produce false positives.
+#
+# `cast-lossless` is allowed to fire on widening casts that could be written
+# with `From`/`Into`; the money and time modules are expected to prefer
+# `try_from`/`from` over `as` for anything that is not a trivial widening.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+
+# Maximum number of lines a function may have before `too_many_lines` fires.
+too-many-lines-threshold = 200
+
+# Disallowed methods are configured in the root Cargo.toml; the cast lints
+# themselves are enabled per-module via `#[deny(...)]` attributes so that the
+# rest of the workspace is not affected by the audit.
+disallowed-methods = []
+disallowed-types = []

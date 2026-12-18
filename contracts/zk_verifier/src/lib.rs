@@ -1203,6 +1203,10 @@ impl ZkVerifierContract {
         versions.push_back(version);
 
         if timestamps.len() > MAX_CREDENTIAL_SNAPSHOTS {
+            // `pop_front_unchecked` is safe here: the branch is only entered
+            // when `timestamps.len() > MAX_CREDENTIAL_SNAPSHOTS` (>= 1), and
+            // `versions` is kept in lockstep with `timestamps` (same length,
+            // same order), so both vectors are guaranteed non-empty.
             let pruned_timestamp = timestamps.pop_front_unchecked();
             versions.pop_front_unchecked();
             env.storage()

@@ -3,6 +3,7 @@
 // implementation was lost to bad merges (see restoration history) and are
 // kept as documentation of the intended event schema even though nothing
 // currently emits them.
+// Tracked separately by issue #678; retained here until that cleanup lands.
 #![allow(dead_code)]
 
 extern crate alloc;

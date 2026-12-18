@@ -212,7 +212,10 @@ pub fn search_vaults(store: &VaultStore, query: &SearchQuery) -> SearchResult {
     let vaults = store.lock().unwrap_or_else(|p| p.into_inner());
     let page = query.page.unwrap_or(1);
     let limit = query.limit.unwrap_or(10);
-    let offset = ((page - 1) * limit) as usize;
+    // `page` and `limit` are `u32`; on 64-bit targets the product always fits
+    // in `usize`, and on 32-bit targets `usize::try_from` guards the overflow.
+    let offset = usize::try_from(u64::from(page.saturating_sub(1)) * u64::from(limit))
+        .unwrap_or(usize::MAX);
 
     let filtered: Vec<Vault> = vaults
         .values()
@@ -247,11 +250,11 @@ pub fn search_vaults(store: &VaultStore, query: &SearchQuery) -> SearchResult {
         .cloned()
         .collect();
 
-    let total = filtered.len() as u32;
+    let total = u32::try_from(filtered.len()).unwrap_or(u32::MAX);
     let paginated: Vec<Vault> = filtered
         .into_iter()
         .skip(offset)
-        .take(limit as usize)
+        .take(usize::try_from(limit).unwrap_or(usize::MAX))
         .collect();
 
     SearchResult {
@@ -2209,7 +2212,7 @@ impl Db {
             "DELETE FROM audit_logs WHERE timestamp < ?1",
             params![cutoff],
         )?;
-        Ok(count as u64)
+        Ok(u64::try_from(count).unwrap_or(u64::MAX))
     }
 
     /// Delete presence rows not seen within `inactive_secs` (#884).
@@ -2219,7 +2222,7 @@ impl Db {
             "DELETE FROM user_presence WHERE last_seen < ?1",
             params![cutoff],
         )?;
-        Ok(count as u64)
+        Ok(u64::try_from(count).unwrap_or(u64::MAX))
     }
 
     /// Delete operational transforms older than `retention_days` (#885).
@@ -2232,7 +2235,7 @@ impl Db {
             "DELETE FROM operational_transforms WHERE timestamp < ?1",
             params![cutoff],
         )?;
-        Ok(count as u64)
+        Ok(u64::try_from(count).unwrap_or(u64::MAX))
     }
 
     /// Remove a tenant and every row that references it, in one transaction (#886).
@@ -2245,7 +2248,7 @@ impl Db {
         tx.execute("DELETE FROM tenant_billing WHERE tenant_id = ?1", params![tenant_id])?;
         let count = tx.execute("DELETE FROM tenants WHERE id = ?1", params![tenant_id])?;
         tx.commit()?;
-        Ok(count as u64)
+        Ok(u64::try_from(count).unwrap_or(u64::MAX))
     }
 
     /// Disable an insurance policy so it drops out of enabled-policy scans (#887).
@@ -2287,6 +2290,8 @@ pub fn get_vault_cached(
 ///
 /// Returns `None` if the vault does not exist in the store. The nested
 /// `Option` mirrors `VaultCache::get_ttl_remaining` (see its doc comment).
+// Justification: the nested `Option` is part of the public cache API contract
+// (`Some(None)` means "vault exists but has no TTL"), so the lint is expected.
 #[allow(clippy::option_option)]
 pub fn get_ttl_remaining_cached(
     store: &VaultStore,
@@ -2335,7 +2340,7 @@ impl Db {
             "DELETE FROM idempotency_keys WHERE created_at < ?1",
             params![cutoff.to_rfc3339()],
         )?;
-        Ok(count as u64)
+        Ok(u64::try_from(count).unwrap_or(u64::MAX))
     }
 
     // ── #69: Multi-Tenancy Support ──────────────────────────────────────────
@@ -2441,7 +2446,7 @@ impl Db {
                 billing.monthly_charge.to_string(),
                 billing.billing_cycle_start.to_rfc3339(),
                 billing.billing_cycle_end.to_rfc3339(),
-                billing.total_vaults as i64,
+                i64::try_from(billing.total_vaults).unwrap_or(i64::MAX),
                 billing.status
             ],
         )?;
@@ -2483,10 +2488,10 @@ impl Db {
                 transform.vault_id,
                 transform.user_id,
                 transform.operation,
-                transform.position as i64,
+                i64::try_from(transform.position).unwrap_or(i64::MAX),
                 transform.content,
                 transform.timestamp.to_rfc3339(),
-                transform.version as i64
+                i64::try_from(transform.version).unwrap_or(i64::MAX)
             ],
         )?;
         Ok(())
@@ -2612,7 +2617,9 @@ impl Db {
                LIMIT ?2",
         )?;
         let search_pattern = format!("%{}%", query);
-        let iter = stmt.query_map(params![search_pattern, limit as i64], |r| {
+        let iter = stmt.query_map(
+            params![search_pattern, i64::try_from(limit).unwrap_or(i64::MAX)],
+            |r| {
             Ok(crate::models::FullTextSearchResult {
                 id: r.get(0)?,
                 vault_id: r.get(1)?,
@@ -2628,7 +2635,8 @@ impl Db {
                 relevance_score: 0.8,
                 matched_fields: vec!["title".to_string(), "content".to_string()],
             })
-        })?;
+            },
+        )?;
         let mut results = Vec::new();
         for r in iter {
             results.push(r?);
@@ -2672,7 +2680,7 @@ impl Db {
                 .query_map(params![vault_id, &facet_name], |r| {
                     Ok(crate::models::FacetValue {
                         value: r.get(0)?,
-                        count: r.get::<_, i64>(1)? as u32,
+                        count: u32::try_from(r.get::<_, i64>(1)?).unwrap_or(u32::MAX),
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -2703,7 +2711,7 @@ impl Db {
                 updated_at     = excluded.updated_at",
             params![
                 policy.data_type,
-                policy.retention_days as i64,
+                i64::try_from(policy.retention_days).unwrap_or(i64::MAX),
                 if policy.enabled { 1i64 } else { 0i64 },
                 policy.description,
                 policy.created_at.to_rfc3339(),
@@ -2755,7 +2763,7 @@ impl Db {
         let enabled_i: i64 = r.get(2)?;
         Ok(crate::models::DataRetentionPolicy {
             data_type: r.get(0)?,
-            retention_days: r.get::<_, i64>(1)? as u32,
+            retention_days: u32::try_from(r.get::<_, i64>(1)?).unwrap_or(u32::MAX),
             enabled: enabled_i != 0,
             description: r.get(3)?,
             created_at,
@@ -3781,9 +3789,9 @@ impl Db {
             };
             let enabled_i: i64 = r.get(1)?;
             Ok(crate::feature_flags::FlagVersionSnapshot {
-                version: r.get::<_, i64>(0)? as u32,
+                version: u32::try_from(r.get::<_, i64>(0)?).unwrap_or(u32::MAX),
                 enabled: enabled_i != 0,
-                rollout_percentage: r.get::<_, i64>(2)? as u8,
+                rollout_percentage: u8::try_from(r.get::<_, i64>(2)?).unwrap_or(u8::MAX),
                 updated_at,
                 updated_by: r.get(4)?,
             })

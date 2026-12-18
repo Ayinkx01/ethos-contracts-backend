@@ -292,6 +292,7 @@ async fn consensus_health_handler(
     }
 }
 
+// `async` is required by axum's `Handler` trait even though this handler never awaits.
 #[allow(clippy::unused_async)]
 async fn assetlinks_handler() -> (
     [(axum::http::header::HeaderName, &'static str); 1],

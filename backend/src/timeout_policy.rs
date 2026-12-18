@@ -5,6 +5,15 @@
 //! header, and emits an alert (tracing warning + counter) whenever a
 //! request is aborted for exceeding its timeout budget.
 
+// This module handles time budgets, so silent truncation/wrapping casts are
+// rejected at compile time (#1143). All conversions here are `u64`-based and
+// use `try_from` where a narrowing conversion is required.
+#![deny(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap
+)]
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -48,6 +57,8 @@ pub enum TimeoutPolicyError {
     },
     #[error("timeout_ms must be > 0")]
     ZeroTimeout,
+    #[error("timeout {requested_ms}ms is out of range for the platform timer")]
+    TimeoutOutOfRange { requested_ms: u64 },
 }
 
 #[derive(Debug, Default)]
@@ -108,6 +119,18 @@ impl TimeoutPolicyStore {
             .max_by_key(|p| p.endpoint_pattern.len())
             .map(|p| p.timeout_ms)
             .unwrap_or(self.default_timeout_ms)
+    }
+
+    /// Converts a millisecond budget into a `Duration`, rejecting values that
+    /// cannot be represented by the platform timer instead of wrapping (#1143).
+    pub fn duration_from_ms(ms: u64) -> Result<Duration, TimeoutPolicyError> {
+        // `Duration::from_millis` is lossless for `u64` milliseconds, but the
+        // tokio timer cannot represent budgets beyond `u64::MAX / 2` ms; guard
+        // explicitly so callers get a typed error rather than a panic.
+        if ms > u64::MAX / 2 {
+            return Err(TimeoutPolicyError::TimeoutOutOfRange { requested_ms: ms });
+        }
+        Ok(Duration::from_millis(ms))
     }
 
     /// Applies a per-request override header, clamped to `max_override_ms`.
@@ -211,7 +234,22 @@ pub async fn timeout_middleware(
     let resolved_ms = state.store.resolve_timeout_ms(&path);
     let effective_ms = state.store.apply_override(resolved_ms, request.headers());
 
-    match tokio::time::timeout(Duration::from_millis(effective_ms), next.run(request)).await {
+    let budget = match TimeoutPolicyStore::duration_from_ms(effective_ms) {
+        Ok(d) => d,
+        Err(err) => {
+            tracing::error!(path, error = %err, "invalid timeout budget");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "code": "invalid_timeout_budget",
+                    "message": err.to_string(),
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    match tokio::time::timeout(budget, next.run(request)).await {
         Ok(response) => response,
         Err(_) => {
             state.store.record_violation(&path, effective_ms);
@@ -346,5 +384,16 @@ mod tests {
         // The endpoint continues to safely resolve to default timeout
         assert_eq!(store.resolve_timeout_ms("/api/critical"), 10_000);
         assert_eq!(store.list().len(), 0);
+    }
+
+    #[test]
+    fn duration_from_ms_rejects_unrepresentable_budget() {
+        assert!(TimeoutPolicyStore::duration_from_ms(1_000).is_ok());
+        assert_eq!(
+            TimeoutPolicyStore::duration_from_ms(u64::MAX),
+            Err(TimeoutPolicyError::TimeoutOutOfRange {
+                requested_ms: u64::MAX
+            })
+        );
     }
 }

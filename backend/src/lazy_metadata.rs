@@ -23,6 +23,7 @@ use std::{
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 
+use crate::clock::{Clock, SystemClock};
 use crate::db::Db;
 
 // ── Errors ───────────────────────────────────────────────────────────────────
@@ -91,6 +92,7 @@ impl Default for MetadataCacheConfig {
 pub struct MetadataCache {
     entries: Mutex<HashMap<String, CacheEntry>>,
     config: MetadataCacheConfig,
+    clock: Arc<dyn Clock>,
     /// Hit / miss counters for observability.
     hits: std::sync::atomic::AtomicU64,
     misses: std::sync::atomic::AtomicU64,
@@ -103,11 +105,17 @@ struct CacheEntry {
 }
 
 impl MetadataCache {
-    /// Create a new cache with the given configuration.
+    /// Create a new cache with the given configuration, using the system clock.
     pub fn new(config: MetadataCacheConfig) -> Self {
+        Self::with_clock(config, Arc::new(SystemClock))
+    }
+
+    /// Create a new cache with the given configuration and an injected clock.
+    pub fn with_clock(config: MetadataCacheConfig, clock: Arc<dyn Clock>) -> Self {
         Self {
             entries: Mutex::new(HashMap::new()),
             config,
+            clock,
             hits: std::sync::atomic::AtomicU64::new(0),
             misses: std::sync::atomic::AtomicU64::new(0),
         }
@@ -115,10 +123,11 @@ impl MetadataCache {
 
     /// Retrieve a cached entry.  Returns `None` if absent or expired.
     pub fn get(&self, vault_id: &str) -> Option<VaultMetadata> {
+        let now = self.clock.now();
         let mut guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(entry) = guard.get_mut(vault_id) {
-            if entry.inserted_at.elapsed() < self.config.ttl {
-                entry.last_accessed = Instant::now();
+            if now.saturating_duration_since(entry.inserted_at) < self.config.ttl {
+                entry.last_accessed = now;
                 self.hits
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return Some(entry.metadata.clone());
@@ -133,6 +142,7 @@ impl MetadataCache {
 
     /// Insert or update an entry, evicting the LRU entry if the cache is full.
     pub fn insert(&self, metadata: VaultMetadata) {
+        let now = self.clock.now();
         let mut guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
 
         // Evict the least-recently-used entry when at capacity.
@@ -150,8 +160,8 @@ impl MetadataCache {
             metadata.vault_id.clone(),
             CacheEntry {
                 metadata,
-                inserted_at: Instant::now(),
-                last_accessed: Instant::now(),
+                inserted_at: now,
+                last_accessed: now,
             },
         );
     }
@@ -205,9 +215,14 @@ impl LazyMetadataLoader {
 
     /// Create a loader with a custom cache configuration.
     pub fn with_config(db: Arc<Db>, config: MetadataCacheConfig) -> Self {
+        Self::with_clock(db, config, Arc::new(SystemClock))
+    }
+
+    /// Create a loader with a custom cache configuration and an injected clock.
+    pub fn with_clock(db: Arc<Db>, config: MetadataCacheConfig, clock: Arc<dyn Clock>) -> Self {
         Self {
             db,
-            cache: Arc::new(MetadataCache::new(config)),
+            cache: Arc::new(MetadataCache::with_clock(config, clock)),
         }
     }
 
@@ -407,14 +422,15 @@ mod tests {
 
     #[test]
     fn cache_expired_entry_treated_as_miss() {
+        let clock = Arc::new(crate::clock::FakeClock::new());
         let config = MetadataCacheConfig {
-            ttl: Duration::from_nanos(1), // expires immediately
+            ttl: Duration::from_secs(1),
             max_entries: 100,
         };
-        let cache = MetadataCache::new(config);
+        let cache = MetadataCache::with_clock(config, clock.clone());
         cache.insert(make_metadata("v-exp"));
-        // The entry's TTL is 1 ns; by the time we call get() it is expired.
-        std::thread::sleep(Duration::from_millis(1));
+        // Advance the fake clock past the TTL instead of sleeping.
+        clock.advance(Duration::from_secs(2));
         assert!(cache.get("v-exp").is_none());
     }
 

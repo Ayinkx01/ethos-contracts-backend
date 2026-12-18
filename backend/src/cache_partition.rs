@@ -6,7 +6,9 @@
 /// so operators can observe per-tenant cache activity.
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::clock::{Clock, SystemClock};
 
 // ── Key namespacing ───────────────────────────────────────────────────────────
 
@@ -36,21 +38,21 @@ pub fn parse_namespaced_key(namespaced: &str) -> Option<(&str, &str)> {
 
 struct PartitionEntry {
     value: String,
-    inserted_at: Instant,
+    inserted_at: Duration,
     ttl: Duration,
 }
 
 impl PartitionEntry {
-    fn new(value: String, ttl: Duration) -> Self {
+    fn new(value: String, ttl: Duration, now: Duration) -> Self {
         Self {
             value,
-            inserted_at: Instant::now(),
+            inserted_at: now,
             ttl,
         }
     }
 
-    fn is_expired(&self) -> bool {
-        self.inserted_at.elapsed() >= self.ttl
+    fn is_expired(&self, now: Duration) -> bool {
+        now.saturating_sub(self.inserted_at) >= self.ttl
     }
 }
 
@@ -77,6 +79,9 @@ impl PartitionStats {
         if total == 0 {
             None
         } else {
+            // Lossy conversion is intentional here: hit/miss counters are
+            // statistics, and an approximate ratio is acceptable even if the
+            // counters exceed 2^53.
             Some(self.hits as f64 / total as f64)
         }
     }
@@ -102,16 +107,16 @@ impl TenantPartition {
     }
 
     /// Insert a value under the given (non-namespaced) key.
-    fn insert(&mut self, key: &str, value: String, ttl: Duration) {
+    fn insert(&mut self, key: &str, value: String, ttl: Duration, now: Duration) {
         self.data
-            .insert(key.to_string(), PartitionEntry::new(value, ttl));
+            .insert(key.to_string(), PartitionEntry::new(value, ttl, now));
     }
 
     /// Get a value. Returns `None` on miss or expiry (and bumps the
     /// eviction counter if the entry was expired).
-    fn get(&mut self, key: &str) -> Option<String> {
+    fn get(&mut self, key: &str, now: Duration) -> Option<String> {
         match self.data.get(key) {
-            Some(entry) if !entry.is_expired() => {
+            Some(entry) if !entry.is_expired(now) => {
                 self.hits = self.hits.saturating_add(1);
                 Some(entry.value.clone())
             }
@@ -139,13 +144,13 @@ impl TenantPartition {
     }
 
     /// Count live (non-expired) keys.
-    fn live_key_count(&self) -> usize {
-        self.data.values().filter(|e| !e.is_expired()).count()
+    fn live_key_count(&self, now: Duration) -> usize {
+        self.data.values().filter(|e| !e.is_expired(now)).count()
     }
 
-    fn stats(&self) -> PartitionStats {
+    fn stats(&self, now: Duration) -> PartitionStats {
         PartitionStats {
-            live_keys: self.live_key_count(),
+            live_keys: self.live_key_count(now),
             hits: self.hits,
             misses: self.misses,
             evictions: self.evictions,
@@ -176,20 +181,34 @@ impl TenantPartition {
 pub struct PartitionedCache {
     partitions: Arc<Mutex<HashMap<String, TenantPartition>>>,
     default_ttl: Duration,
+    clock: Arc<dyn Clock>,
 }
 
 impl PartitionedCache {
-    /// Create a new cache with the given default TTL.
+    /// Create a new cache with the given default TTL, using the system clock.
     pub fn new(default_ttl: Duration) -> Self {
+        Self::with_clock(default_ttl, Arc::new(SystemClock))
+    }
+
+    /// Create a new cache with the given default TTL and an injected clock.
+    ///
+    /// Injecting a clock allows tests to advance time deterministically
+    /// instead of sleeping on the wall clock.
+    pub fn with_clock(default_ttl: Duration, clock: Arc<dyn Clock>) -> Self {
         Self {
             partitions: Arc::new(Mutex::new(HashMap::new())),
             default_ttl,
+            clock,
         }
     }
 
     /// Create with the default 5-minute TTL.
     pub fn with_default_ttl() -> Self {
         Self::new(Duration::from_secs(300))
+    }
+
+    fn now(&self) -> Duration {
+        self.clock.now()
     }
 
     // ── Core get / set / remove ───────────────────────────────────────────────
@@ -201,21 +220,23 @@ impl PartitionedCache {
 
     /// Insert a value with a custom TTL.
     pub fn set_with_ttl(&self, tenant_id: &str, key: &str, value: String, ttl: Duration) {
+        let now = self.now();
         let mut partitions = self.partitions.lock().unwrap_or_else(|p| p.into_inner());
         partitions
             .entry(tenant_id.to_string())
             .or_insert_with(TenantPartition::new)
-            .insert(key, value, ttl);
+            .insert(key, value, ttl, now);
     }
 
     /// Retrieve a value for the given tenant and key.
     ///
     /// Returns `None` on cache miss or if the entry has expired.
     pub fn get(&self, tenant_id: &str, key: &str) -> Option<String> {
+        let now = self.now();
         let mut partitions = self.partitions.lock().unwrap_or_else(|p| p.into_inner());
         partitions
             .get_mut(tenant_id)
-            .and_then(|p| p.get(key))
+            .and_then(|p| p.get(key, now))
     }
 
     /// Remove a single key from the given tenant's partition.
@@ -288,16 +309,18 @@ impl PartitionedCache {
     ///
     /// Returns `None` if the tenant has never accessed the cache.
     pub fn partition_stats(&self, tenant_id: &str) -> Option<PartitionStats> {
+        let now = self.now();
         let partitions = self.partitions.lock().unwrap_or_else(|p| p.into_inner());
-        partitions.get(tenant_id).map(|p| p.stats())
+        partitions.get(tenant_id).map(|p| p.stats(now))
     }
 
     /// Return statistics for all known tenant partitions.
     pub fn all_partition_stats(&self) -> HashMap<String, PartitionStats> {
+        let now = self.now();
         let partitions = self.partitions.lock().unwrap_or_else(|p| p.into_inner());
         partitions
             .iter()
-            .map(|(id, p)| (id.clone(), p.stats()))
+            .map(|(id, p)| (id.clone(), p.stats(now)))
             .collect()
     }
 
@@ -318,7 +341,39 @@ impl Default for PartitionedCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
+
+    /// Deterministic fake clock for tests: time only moves when `advance`
+    /// is called, so no test needs to sleep on the wall clock.
+    struct FakeClock {
+        now_ms: AtomicU64,
+    }
+
+    impl FakeClock {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                now_ms: AtomicU64::new(0),
+            })
+        }
+
+        fn advance(&self, by: Duration) {
+            let delta = u64::try_from(by.as_millis()).unwrap_or(u64::MAX);
+            self.now_ms.fetch_add(delta, Ordering::SeqCst);
+        }
+    }
+
+    impl Clock for FakeClock {
+        fn now(&self) -> Duration {
+            Duration::from_millis(self.now_ms.load(Ordering::SeqCst))
+        }
+    }
+
+    fn cache_with_fake_clock(default_ttl: Duration) -> (PartitionedCache, Arc<FakeClock>) {
+        let clock = FakeClock::new();
+        let cache = PartitionedCache::with_clock(default_ttl, clock.clone());
+        (cache, clock)
+    }
 
     // ── namespaced_key ────────────────────────────────────────────────────────
 
@@ -407,15 +462,15 @@ mod tests {
 
     #[test]
     fn test_entry_expires_after_ttl() {
-        let cache = PartitionedCache::new(Duration::from_millis(1));
+        let (cache, clock) = cache_with_fake_clock(Duration::from_millis(1));
         cache.set("tenant_a", "k1", "value".to_string());
-        std::thread::sleep(Duration::from_millis(5));
+        clock.advance(Duration::from_millis(5));
         assert!(cache.get("tenant_a", "k1").is_none());
     }
 
     #[test]
     fn test_set_with_custom_ttl() {
-        let cache = PartitionedCache::new(Duration::from_secs(60));
+        let (cache, clock) = cache_with_fake_clock(Duration::from_secs(60));
         // Override with a very short TTL.
         cache.set_with_ttl(
             "tenant_a",
@@ -423,7 +478,7 @@ mod tests {
             "value".to_string(),
             Duration::from_millis(1),
         );
-        std::thread::sleep(Duration::from_millis(5));
+        clock.advance(Duration::from_millis(5));
         assert!(cache.get("tenant_a", "k1").is_none());
     }
 
@@ -510,9 +565,9 @@ mod tests {
 
     #[test]
     fn test_partition_stats_evictions_on_expiry() {
-        let cache = PartitionedCache::new(Duration::from_millis(1));
+        let (cache, clock) = cache_with_fake_clock(Duration::from_millis(1));
         cache.set("tenant_a", "k1", "v".to_string());
-        std::thread::sleep(Duration::from_millis(5));
+        clock.advance(Duration::from_millis(5));
         // Accessing an expired entry should increment evictions.
         let _ = cache.get("tenant_a", "k1");
 
