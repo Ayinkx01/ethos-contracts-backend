@@ -14,6 +14,12 @@
 //! [`enforce`] returns an error without producing a compacted series, so the
 //! caller keeps the original samples. Retention never drops unarchived data.
 //!
+//! Archive writes are keyed by series and time range, so re-running
+//! enforcement after a crash between the archive write and the caller's delete
+//! does not duplicate archived samples. [`enforce`] returns a [`CommitToken`]
+//! describing the archived range, which the caller can use to delete the
+//! corresponding samples from the live store.
+//!
 //! Downsampling is type-aware. Counters are cumulative, so a bucket keeps its
 //! last value. Gauges and histograms are sampled, so a bucket keeps the mean.
 
@@ -153,10 +159,63 @@ pub fn default_policy(metric: MetricType) -> RetentionPolicy {
 }
 
 /// Destination for samples that have aged out of the daily window.
+///
+/// Writes are keyed by series and time range: writing the same range again
+/// must be a no-op (or an overwrite), never a duplicate append. This makes
+/// archive-then-delete idempotent when a caller retries after a crash between
+/// the archive write and the delete from the live store.
 pub trait Archive {
-    /// Persist `samples` for `series`. Returning an error means nothing was
-    /// durably written, and the caller must not remove the samples.
-    fn write(&mut self, series: &str, samples: &[Sample]) -> Result<(), ArchiveError>;
+    /// Persist `samples` for `series` covering `range`. Returning an error
+    /// means nothing was durably written, and the caller must not remove the
+    /// samples. Re-writing an already archived range must not duplicate data.
+    fn write_range(
+        &mut self,
+        series: &str,
+        range: &TimeRange,
+        samples: &[Sample],
+    ) -> Result<(), ArchiveError>;
+
+    /// Persist `samples` for `series`. The range is derived from the samples.
+    /// Returning an error means nothing was durably written, and the caller
+    /// must not remove the samples.
+    fn write(&mut self, series: &str, samples: &[Sample]) -> Result<(), ArchiveError> {
+        let range = TimeRange::covering(samples);
+        self.write_range(series, &range, samples)
+    }
+}
+
+/// An inclusive time range `[start, end]` of archived samples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TimeRange {
+    pub start: i64,
+    pub end: i64,
+}
+
+impl TimeRange {
+    /// Range covering `samples`, or `None` if `samples` is empty.
+    pub fn covering(samples: &[Sample]) -> Self {
+        let mut start = i64::MAX;
+        let mut end = i64::MIN;
+        for sample in samples {
+            start = start.min(sample.timestamp);
+            end = end.max(sample.timestamp);
+        }
+        if samples.is_empty() {
+            Self { start: 0, end: 0 }
+        } else {
+            Self { start, end }
+        }
+    }
+}
+
+/// Marker returned by [`enforce`] once the expired range has been archived.
+/// The caller deletes the samples in `range` from the live store only after
+/// receiving this token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitToken {
+    pub series: String,
+    pub range: TimeRange,
+    pub count: usize,
 }
 
 /// An archive write failed.
@@ -177,29 +236,74 @@ impl From<io::Error> for ArchiveError {
     }
 }
 
-/// In-memory archive, mainly for tests and dry runs.
+/// Reasons retention could not be planned or enforced.
+#[derive(Debug)]
+pub enum RetentionError {
+    /// A cutoff computation overflowed `i64`.
+    Overflow,
+    /// The archive write failed.
+    Archive(ArchiveError),
+}
+
+impl fmt::Display for RetentionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Overflow => write!(f, "retention cutoff computation overflowed"),
+            Self::Archive(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for RetentionError {}
+
+impl From<ArchiveError> for RetentionError {
+    fn from(err: ArchiveError) -> Self {
+        Self::Archive(err)
+    }
+}
+
+/// In-memory archive, mainly for tests and dry runs. Writes are keyed by
+/// series and time range, so re-writing the same range replaces the previous
+/// entry instead of duplicating samples.
 #[derive(Debug, Default)]
 pub struct MemoryArchive {
     pub entries: Vec<(String, Sample)>,
+    ranges: BTreeMap<(String, TimeRange), Vec<Sample>>,
 }
 
 impl Archive for MemoryArchive {
-    fn write(&mut self, series: &str, samples: &[Sample]) -> Result<(), ArchiveError> {
-        self.entries
-            .extend(samples.iter().map(|s| (series.to_string(), *s)));
+    fn write_range(
+        &mut self,
+        series: &str,
+        range: &TimeRange,
+        samples: &[Sample],
+    ) -> Result<(), ArchiveError> {
+        self.ranges
+            .insert((series.to_string(), *range), samples.to_vec());
+        self.entries.clear();
+        for ((series, _), samples) in &self.ranges {
+            self.entries
+                .extend(samples.iter().map(|s| (series.clone(), *s)));
+        }
         Ok(())
     }
 }
 
 /// Archive that appends one JSON object per sample to any writer, such as a
-/// file or an object-store upload buffer.
+/// file or an object-store upload buffer. Writes are keyed by series and time
+/// range: re-writing an already archived range is a no-op, so retries do not
+/// duplicate samples.
 pub struct JsonLinesArchive<W: Write> {
     writer: W,
+    written: BTreeMap<(String, TimeRange), Vec<Sample>>,
 }
 
 impl<W: Write> JsonLinesArchive<W> {
     pub fn new(writer: W) -> Self {
-        Self { writer }
+        Self {
+            writer,
+            written: BTreeMap::new(),
+        }
     }
 
     /// Recover the underlying writer.
@@ -209,7 +313,16 @@ impl<W: Write> JsonLinesArchive<W> {
 }
 
 impl<W: Write> Archive for JsonLinesArchive<W> {
-    fn write(&mut self, series: &str, samples: &[Sample]) -> Result<(), ArchiveError> {
+    fn write_range(
+        &mut self,
+        series: &str,
+        range: &TimeRange,
+        samples: &[Sample],
+    ) -> Result<(), ArchiveError> {
+        let key = (series.to_string(), *range);
+        if self.written.contains_key(&key) {
+            return Ok(());
+        }
         for sample in samples {
             // JSON has no NaN or infinity, so non-finite values are written as null.
             let value = if sample.value.is_finite() {
@@ -226,6 +339,7 @@ impl<W: Write> Archive for JsonLinesArchive<W> {
             )?;
         }
         self.writer.flush()?;
+        self.written.insert(key, samples.to_vec());
         Ok(())
     }
 }
@@ -260,15 +374,24 @@ pub struct RetentionOutcome {
 
 /// Pure planning step: split `samples` by age and compact the older tiers.
 /// Does not touch any archive, so it is safe to call for a dry run.
+///
+/// Returns [`RetentionError::Overflow`] if any cutoff computation overflows
+/// `i64` (for example `now = i64::MIN` with a large policy window).
 pub fn plan(
     samples: &[Sample],
     metric: MetricType,
     policy: &RetentionPolicy,
     now: i64,
-) -> RetentionOutcome {
-    let raw_cutoff = now - policy.raw_secs;
-    let hourly_cutoff = now - policy.hourly_secs;
-    let daily_cutoff = now - policy.daily_secs;
+) -> Result<RetentionOutcome, RetentionError> {
+    let raw_cutoff = now
+        .checked_sub(policy.raw_secs)
+        .ok_or(RetentionError::Overflow)?;
+    let hourly_cutoff = now
+        .checked_sub(policy.hourly_secs)
+        .ok_or(RetentionError::Overflow)?;
+    let daily_cutoff = now
+        .checked_sub(policy.daily_secs)
+        .ok_or(RetentionError::Overflow)?;
 
     let mut raw = Vec::new();
     let mut hourly: Vec<Sample> = Vec::new();
@@ -299,19 +422,21 @@ pub fn plan(
         (Vec::new(), expired.len())
     };
 
-    RetentionOutcome {
+    Ok(RetentionOutcome {
         retained,
         archived,
         dropped,
-    }
+    })
 }
 
 /// Apply the policy for `metric` to `samples` at time `now`.
 ///
-/// Expired samples go to `archive` first. If the write fails, the error is
-/// returned and no compacted series is produced, so the caller keeps its
-/// original data. The result is idempotent: applying it again with the same
-/// `now` leaves the retained series unchanged.
+/// Expired samples go to `archive` first, keyed by series and time range. If
+/// the write fails, the error is returned and no compacted series is produced,
+/// so the caller keeps its original data. On success the returned
+/// [`CommitToken`] records the archived range; the caller deletes that range
+/// from the live store only after receiving it. Re-running enforcement for the
+/// same range is idempotent and does not duplicate archived samples.
 pub fn enforce(
     series: &str,
     samples: &[Sample],
@@ -319,12 +444,20 @@ pub fn enforce(
     policy: &RetentionPolicy,
     now: i64,
     archive: &mut dyn Archive,
-) -> Result<RetentionOutcome, ArchiveError> {
-    let outcome = plan(samples, metric, policy, now);
-    if !outcome.archived.is_empty() {
-        archive.write(series, &outcome.archived)?;
-    }
-    Ok(outcome)
+) -> Result<(RetentionOutcome, Option<CommitToken>), RetentionError> {
+    let outcome = plan(samples, metric, policy, now)?;
+    let token = if outcome.archived.is_empty() {
+        None
+    } else {
+        let range = TimeRange::covering(&outcome.archived);
+        archive.write_range(series, &range, &outcome.archived)?;
+        Some(CommitToken {
+            series: series.to_string(),
+            range,
+            count: outcome.archived.len(),
+        })
+    };
+    Ok((outcome, token))
 }
 
 /// Bucket samples by `bucket_secs` and reduce each bucket to one sample.
@@ -423,7 +556,7 @@ mod tests {
                 value: 2.0,
             },
         ];
-        let out = plan(&samples, MetricType::Gauge, &policy(false), NOW);
+        let out = plan(&samples, MetricType::Gauge, &policy(false), NOW).unwrap();
         assert_eq!(out.retained.len(), 2);
         assert_eq!(out.retained[0].timestamp, NOW - 120);
         assert_eq!(out.dropped, 0);
@@ -448,7 +581,7 @@ mod tests {
                 value: 30.0,
             },
         ];
-        let out = plan(&samples, MetricType::Gauge, &policy(false), NOW);
+        let out = plan(&samples, MetricType::Gauge, &policy(false), NOW).unwrap();
         assert_eq!(out.retained.len(), 1);
         assert_eq!(out.retained[0].timestamp, base);
         assert!((out.retained[0].value - 20.0).abs() < 1e-9);
@@ -471,7 +604,7 @@ mod tests {
                 value: 180.0,
             },
         ];
-        let out = plan(&samples, MetricType::Counter, &policy(true), NOW);
+        let out = plan(&samples, MetricType::Counter, &policy(true), NOW).unwrap();
         assert_eq!(out.retained.len(), 1);
         assert!((out.retained[0].value - 250.0).abs() < 1e-9);
     }
@@ -483,7 +616,7 @@ mod tests {
             timestamp: old,
             value: 5.0,
         }];
-        let out = plan(&samples, MetricType::Counter, &policy(true), NOW);
+        let out = plan(&samples, MetricType::Counter, &policy(true), NOW).unwrap();
         assert!(out.retained.is_empty());
         assert_eq!(out.archived, samples);
         assert_eq!(out.dropped, 0);
@@ -495,7 +628,7 @@ mod tests {
             timestamp: NOW - 40 * DAY_SECS,
             value: 5.0,
         }];
-        let out = plan(&samples, MetricType::Gauge, &policy(false), NOW);
+        let out = plan(&samples, MetricType::Gauge, &policy(false), NOW).unwrap();
         assert!(out.retained.is_empty());
         assert!(out.archived.is_empty());
         assert_eq!(out.dropped, 1);
@@ -508,7 +641,7 @@ mod tests {
             value: 5.0,
         }];
         let mut archive = MemoryArchive::default();
-        let out = enforce(
+        let (out, token) = enforce(
             "requests",
             &samples,
             MetricType::Counter,
@@ -520,12 +653,27 @@ mod tests {
         assert!(out.retained.is_empty());
         assert_eq!(archive.entries.len(), 1);
         assert_eq!(archive.entries[0].0, "requests");
+        let token = token.expect("archived samples produce a commit token");
+        assert_eq!(token.series, "requests");
+        assert_eq!(token.count, 1);
+        assert_eq!(
+            token.range,
+            TimeRange {
+                start: NOW - 40 * DAY_SECS,
+                end: NOW - 40 * DAY_SECS,
+            }
+        );
     }
 
     struct FailingArchive;
 
     impl Archive for FailingArchive {
-        fn write(&mut self, _series: &str, _samples: &[Sample]) -> Result<(), ArchiveError> {
+        fn write_range(
+            &mut self,
+            _series: &str,
+            _range: &TimeRange,
+            _samples: &[Sample],
+        ) -> Result<(), ArchiveError> {
             Err(ArchiveError("disk full".into()))
         }
     }
@@ -566,7 +714,7 @@ mod tests {
             })
             .collect();
         let mut archive = MemoryArchive::default();
-        let first = enforce(
+        let (first, _) = enforce(
             "s",
             &samples,
             MetricType::Gauge,
@@ -575,7 +723,7 @@ mod tests {
             &mut archive,
         )
         .unwrap();
-        let second = enforce(
+        let (second, _) = enforce(
             "s",
             &first.retained,
             MetricType::Gauge,
@@ -585,6 +733,113 @@ mod tests {
         )
         .unwrap();
         assert_eq!(first.retained, second.retained);
+    }
+
+    #[test]
+    fn rerunning_enforcement_does_not_duplicate_archived_samples() {
+        let samples = vec![
+            Sample {
+                timestamp: NOW - 40 * DAY_SECS,
+                value: 5.0,
+            },
+            Sample {
+                timestamp: NOW - 50 * DAY_SECS,
+                value: 7.0,
+            },
+            Sample {
+                timestamp: NOW - 60,
+                value: 1.0,
+            },
+        ];
+        let mut archive = MemoryArchive::default();
+        // First run archives the expired samples and returns a commit token.
+        let (first, token) = enforce(
+            "requests",
+            &samples,
+            MetricType::Counter,
+            &policy(true),
+            NOW,
+            &mut archive,
+        )
+        .unwrap();
+        assert!(token.is_some());
+        assert_eq!(archive.entries.len(), 2);
+
+        // Simulate a crash before the caller deleted the expired samples from
+        // the live store: the retry sees the same input and must not duplicate.
+        let (second, token2) = enforce(
+            "requests",
+            &samples,
+            MetricType::Counter,
+            &policy(true),
+            NOW,
+            &mut archive,
+        )
+        .unwrap();
+        assert_eq!(first, second);
+        assert_eq!(token, token2);
+        assert_eq!(archive.entries.len(), 2);
+    }
+
+    #[test]
+    fn json_lines_archive_does_not_duplicate_on_retry() {
+        let samples = vec![Sample {
+            timestamp: NOW - 40 * DAY_SECS,
+            value: 5.0,
+        }];
+        let mut archive = JsonLinesArchive::new(Vec::new());
+        enforce(
+            "requests",
+            &samples,
+            MetricType::Counter,
+            &policy(true),
+            NOW,
+            &mut archive,
+        )
+        .unwrap();
+        enforce(
+            "requests",
+            &samples,
+            MetricType::Counter,
+            &policy(true),
+            NOW,
+            &mut archive,
+        )
+        .unwrap();
+        let text = String::from_utf8(archive.into_inner()).unwrap();
+        assert_eq!(text.lines().count(), 1);
+    }
+
+    #[test]
+    fn plan_returns_overflow_error_for_extreme_timestamps() {
+        let samples = vec![Sample {
+            timestamp: i64::MIN,
+            value: 1.0,
+        }];
+        let huge = RetentionPolicy {
+            raw_secs: i64::MAX,
+            hourly_secs: i64::MAX,
+            daily_secs: i64::MAX,
+            archive: true,
+        };
+        let err = plan(&samples, MetricType::Counter, &huge, i64::MIN).unwrap_err();
+        assert!(matches!(err, RetentionError::Overflow));
+
+        let err = plan(&samples, MetricType::Counter, &policy(true), i64::MIN).unwrap_err();
+        assert!(matches!(err, RetentionError::Overflow));
+
+        let mut archive = MemoryArchive::default();
+        let err = enforce(
+            "s",
+            &samples,
+            MetricType::Counter,
+            &huge,
+            i64::MIN,
+            &mut archive,
+        )
+        .unwrap_err();
+        assert!(matches!(err, RetentionError::Overflow));
+        assert!(archive.entries.is_empty());
     }
 
     #[test]
@@ -603,7 +858,7 @@ mod tests {
                 value: 3.0,
             },
         ];
-        let out = plan(&samples, MetricType::Gauge, &policy(false), NOW);
+        let out = plan(&samples, MetricType::Gauge, &policy(false), NOW).unwrap();
         let mut sorted = out.retained.clone();
         sorted.sort_by_key(|s| s.timestamp);
         assert_eq!(out.retained, sorted);
@@ -612,6 +867,22 @@ mod tests {
     #[test]
     fn json_lines_archive_writes_one_object_per_sample() {
         let mut archive = JsonLinesArchive::new(Vec::new());
+        archive
+            .write(
+                "vault \"alpha\"",
+                &[
+                    Sample {
+                        timestamp: 10,
+                        value: 1.5,
+                    },
+                    Sample {
+                        timestamp: 20,
+                        value: f64::NAN,
+                    },
+                ],
+            )
+            .unwrap();
+        // Writing the same range again is a no-op.
         archive
             .write(
                 "vault \"alpha\"",
