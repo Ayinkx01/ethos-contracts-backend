@@ -118,7 +118,10 @@ use ethos_protocol_backend::{
         complete_authentication, complete_registration, list_credentials, remove_credential,
         WebAuthnState,
     },
-    webhook::{delete_webhook, list_webhooks, register_webhook, verify_webhook, WebhookState},
+    webhook::{
+        delete_webhook, list_webhooks, register_webhook, rotate_webhook_secret, verify_webhook,
+        WebhookState,
+    },
 };
 
 #[cfg(test)]
@@ -459,10 +462,39 @@ pub fn build_router(state: AppState) -> Router {
             "/api/vaults/:vault_id/simulate-release",
             get(routes::simulate_release),
         )
-        // ── Webhook routes (#65) ─────────────────────────────────────────────
-        .route("/webhooks", post(register_webhook).get(list_webhooks))
-        .route("/webhooks/:id", delete(delete_webhook))
-        .route("/webhooks/verify", post(verify_webhook))
+        // ── Webhook routes (#65, #1119, #1120) ───────────────────────────────
+        // Every webhook management route requires an authenticated principal
+        // (admin or API key); unauthenticated callers receive 401.
+        .route(
+            "/webhooks",
+            post(register_webhook)
+                .get(list_webhooks)
+                .route_layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    ethos_protocol_backend::auth::require_webhook_auth,
+                )),
+        )
+        .route(
+            "/webhooks/:id",
+            delete(delete_webhook).route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                ethos_protocol_backend::auth::require_webhook_auth,
+            )),
+        )
+        .route(
+            "/webhooks/:id/rotate",
+            post(rotate_webhook_secret).route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                ethos_protocol_backend::auth::require_webhook_auth,
+            )),
+        )
+        .route(
+            "/webhooks/verify",
+            post(verify_webhook).route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                ethos_protocol_backend::auth::require_webhook_auth,
+            )),
+        )
         // ── Dead-letter queue operator routes ────────────────────────────────
         .route(
             "/admin/dlq",
@@ -1080,6 +1112,104 @@ async fn main() {
     )
     .await
     .unwrap();
+}
+
+#[cfg(test)]
+mod webhook_auth_tests {
+    use super::*;
+    use axum::body::to_bytes;
+    use tower::ServiceExt;
+
+    async fn assert_unauthorized(request: Request<Body>) {
+        let app = build_router(AppState::for_tests());
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "expected 401 for unauthenticated webhook management request"
+        );
+    }
+
+    #[tokio::test]
+    async fn register_webhook_requires_auth() {
+        assert_unauthorized(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/webhooks")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"url":"https://example.com/hook"}"#))
+                .unwrap(),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn list_webhooks_requires_auth() {
+        assert_unauthorized(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/webhooks")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn delete_webhook_requires_auth() {
+        assert_unauthorized(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri("/webhooks/some-id")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn rotate_webhook_secret_requires_auth() {
+        assert_unauthorized(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/webhooks/some-id/rotate")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn verify_webhook_requires_auth() {
+        assert_unauthorized(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/webhooks/verify")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_webhook_requests_do_not_leak_secrets() {
+        let app = build_router(AppState::for_tests());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/webhooks")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(!text.contains("secret"));
+    }
 }
 
 #[cfg(test)]

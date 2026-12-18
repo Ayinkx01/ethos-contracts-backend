@@ -30,6 +30,7 @@
 //! | CredentialLifecycleAnomaly   | > 10 errors / 15 min       |
 
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 
 use axum::{
@@ -432,19 +433,144 @@ pub fn evaluate_rule(rule: &AlertRule, metrics: &CurrentMetrics) -> Option<Fired
     })
 }
 
+/// Return a redacted representation of a destination URL: scheme + host only,
+/// with any path, query, fragment and userinfo stripped. This is safe to log
+/// because webhook URLs can embed secrets in their path or query string.
+fn redacted_destination(destination: &str) -> String {
+    match reqwest::Url::parse(destination) {
+        Ok(url) => match url.host_str() {
+            Some(host) => format!("{}://{}", url.scheme(), host),
+            None => format!("{}://<redacted>", url.scheme()),
+        },
+        Err(_) => "<invalid-url>".to_string(),
+    }
+}
+
+/// Return a comma-separated list of redacted destination hosts for logging.
+fn redacted_destinations(destinations: &[String]) -> String {
+    destinations
+        .iter()
+        .map(|d| redacted_destination(d))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Returns `true` if the given IP address is not publicly routable and must be
+/// rejected as an alert destination (SSRF protection, issue #1122).
+fn is_non_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_non_public_ipv4(v4),
+        IpAddr::V6(v6) => is_non_public_ipv6(v6),
+    }
+}
+
+fn is_non_public_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        // 100.64.0.0/10 — carrier-grade NAT
+        || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64)
+        // 192.0.0.0/24 — IETF protocol assignments
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+        // 198.18.0.0/15 — benchmarking
+        || (octets[0] == 198 && (octets[1] & 0b1111_1110) == 18)
+        // 240.0.0.0/4 — reserved
+        || octets[0] >= 240
+}
+
+fn is_non_public_ipv6(ip: Ipv6Addr) -> bool {
+    let segments = ip.segments();
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        // fc00::/7 — unique local addresses
+        || (segments[0] & 0xfe00) == 0xfc00
+        // fe80::/10 — link-local
+        || (segments[0] & 0xffc0) == 0xfe80
+        // fec0::/10 — deprecated site-local
+        || (segments[0] & 0xffc0) == 0xfec0
+        // ::ffff:0:0/96 — IPv4-mapped addresses, check the embedded IPv4
+        || ip.to_ipv4_mapped().map(is_non_public_ipv4).unwrap_or(false)
+}
+
+/// Validate a single alert destination URL.
+///
+/// Only `https` URLs pointing at public hosts are allowed. The host is
+/// resolved and every resolved address must be publicly routable; private,
+/// loopback, link-local and other reserved ranges are rejected to prevent
+/// SSRF into the internal network (issue #1122).
+pub fn validate_destination(destination: &str) -> Result<(), String> {
+    let url = reqwest::Url::parse(destination)
+        .map_err(|_| "destination is not a valid URL".to_string())?;
+
+    if url.scheme() != "https" {
+        return Err(format!(
+            "destination scheme '{}' is not allowed; only https is permitted",
+            url.scheme()
+        ));
+    }
+
+    let host = url
+        .host_str()
+        .ok_or_else(|| "destination URL has no host".to_string())?;
+
+    // Reject bracketed IPv6 literals and bare IPs directly.
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_non_public_ip(ip) {
+            return Err(format!("destination host '{host}' is not a public address"));
+        }
+        return Ok(());
+    }
+
+    let port = url.port_or_known_default().unwrap_or(443);
+    let addrs: Vec<_> = (host, port)
+        .to_socket_addrs()
+        .map_err(|_| format!("destination host '{host}' could not be resolved"))?
+        .collect();
+
+    if addrs.is_empty() {
+        return Err(format!("destination host '{host}' could not be resolved"));
+    }
+
+    for addr in addrs {
+        if is_non_public_ip(addr.ip()) {
+            return Err(format!(
+                "destination host '{host}' resolves to a non-public address"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Validate every destination in a rule, returning the first error encountered.
+pub fn validate_destinations(destinations: &[String]) -> Result<(), String> {
+    for destination in destinations {
+        validate_destination(destination)?;
+    }
+    Ok(())
+}
+
 /// Dispatch a notification for a fired alert through the given channel.
 ///
 /// In a production deployment this would invoke the real Slack/email/webhook
 /// client. For now it emits a structured log entry that can be ingested by
 /// any log-aggregation pipeline.
 fn dispatch_notification(channel: &AlertChannel, rule: &AlertRule, message: &str) {
+    let destination_count = rule.destinations.len();
     match channel {
         AlertChannel::Slack => {
             tracing::info!(
                 channel = "slack",
                 rule_name = %rule.name,
                 severity = ?rule.severity,
-                destinations = ?rule.destinations,
+                destination_count,
+                destinations = %redacted_destinations(&rule.destinations),
                 message = %message,
                 "ALERT dispatched via Slack"
             );
@@ -455,7 +581,8 @@ fn dispatch_notification(channel: &AlertChannel, rule: &AlertRule, message: &str
                 channel = "email",
                 rule_name = %rule.name,
                 severity = ?rule.severity,
-                destinations = ?rule.destinations,
+                destination_count,
+                destinations = %redacted_destinations(&rule.destinations),
                 message = %message,
                 "ALERT dispatched via Email"
             );
@@ -465,7 +592,8 @@ fn dispatch_notification(channel: &AlertChannel, rule: &AlertRule, message: &str
                 channel = "webhook",
                 rule_name = %rule.name,
                 severity = ?rule.severity,
-                destinations = ?rule.destinations,
+                destination_count,
+                destinations = %redacted_destinations(&rule.destinations),
                 message = %message,
                 "ALERT dispatched via Webhook"
             );
@@ -501,6 +629,15 @@ fn deliver_http(channel: &'static str, rule: &AlertRule, message: &str) {
         "severity": format!("{:?}", rule.severity),
     });
     for destination in rule.destinations.clone() {
+        if let Err(reason) = validate_destination(&destination) {
+            tracing::error!(
+                channel,
+                rule_name = %rule.name,
+                reason = %reason,
+                "alert destination rejected"
+            );
+            continue;
+        }
         let payload = payload.clone();
         handle.spawn(async move {
             match reqwest::Client::new().post(&destination).json(&payload).send().await {
@@ -553,6 +690,12 @@ pub async fn create_alert_rule(
         return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({ "error": "at least one notification channel is required" })),
+        ));
+    }
+    if let Err(reason) = validate_destinations(&body.destinations) {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({ "error": reason })),
         ));
     }
 
@@ -817,6 +960,126 @@ mod tests {
                 thresholds: AlertThresholds::default(),
                 channels: vec![AlertChannel::Log],
                 destinations: vec![],
+                enabled: true,
+            }),
+        )
+        .await;
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn redacted_destination_strips_path_and_query() {
+        let redacted =
+            redacted_destination("https://hooks.slack.com/services/T000/B000/SECRET?token=abc");
+        assert_eq!(redacted, "https://hooks.slack.com");
+        assert!(!redacted.contains("SECRET"));
+        assert!(!redacted.contains("token"));
+    }
+
+    #[test]
+    fn redacted_destinations_never_contain_secret_paths() {
+        let destinations = vec![
+            "https://hooks.slack.com/services/T000/B000/SECRET".to_string(),
+            "https://example.com/webhook?key=supersecret".to_string(),
+        ];
+        let logged = redacted_destinations(&destinations);
+        assert!(!logged.contains("SECRET"));
+        assert!(!logged.contains("supersecret"));
+        assert!(logged.contains("hooks.slack.com"));
+    }
+
+    #[test]
+    fn validate_destination_rejects_http() {
+        assert!(validate_destination("http://example.com/hook").is_err());
+    }
+
+    #[test]
+    fn validate_destination_rejects_localhost() {
+        assert!(validate_destination("https://localhost/hook").is_err());
+    }
+
+    #[test]
+    fn validate_destination_rejects_loopback_ip() {
+        assert!(validate_destination("https://127.0.0.1/hook").is_err());
+    }
+
+    #[test]
+    fn validate_destination_rejects_private_ip() {
+        assert!(validate_destination("https://10.0.0.1/hook").is_err());
+        assert!(validate_destination("https://192.168.1.10/hook").is_err());
+        assert!(validate_destination("https://172.16.0.5/hook").is_err());
+    }
+
+    #[test]
+    fn validate_destination_rejects_link_local_ip() {
+        assert!(validate_destination("https://169.254.169.254/latest/meta-data").is_err());
+    }
+
+    #[test]
+    fn validate_destination_rejects_ipv6_loopback() {
+        assert!(validate_destination("https://[::1]/hook").is_err());
+    }
+
+    #[test]
+    fn validate_destination_rejects_ipv6_link_local() {
+        assert!(validate_destination("https://[fe80::1]/hook").is_err());
+    }
+
+    #[test]
+    fn validate_destination_rejects_ipv6_unique_local() {
+        assert!(validate_destination("https://[fd00::1]/hook").is_err());
+    }
+
+    #[test]
+    fn validate_destination_rejects_ipv4_mapped_ipv6_loopback() {
+        assert!(validate_destination("https://[::ffff:127.0.0.1]/hook").is_err());
+    }
+
+    #[test]
+    fn validate_destination_accepts_public_https_ip() {
+        assert!(validate_destination("https://93.184.216.34/hook").is_ok());
+    }
+
+    #[test]
+    fn validate_destination_accepts_public_https_host() {
+        // example.com resolves to public addresses in standard environments.
+        assert!(validate_destination("https://example.com/hook").is_ok());
+    }
+
+    #[test]
+    fn validate_destinations_rejects_any_invalid_entry() {
+        let destinations = vec![
+            "https://example.com/hook".to_string(),
+            "http://example.com/hook".to_string(),
+        ];
+        assert!(validate_destinations(&destinations).is_err());
+    }
+
+    #[test]
+    fn non_public_ip_classification() {
+        assert!(is_non_public_ip("127.0.0.1".parse().unwrap()));
+        assert!(is_non_public_ip("10.1.2.3".parse().unwrap()));
+        assert!(is_non_public_ip("169.254.1.1".parse().unwrap()));
+        assert!(is_non_public_ip("::1".parse().unwrap()));
+        assert!(is_non_public_ip("fe80::1".parse().unwrap()));
+        assert!(is_non_public_ip("fc00::1".parse().unwrap()));
+        assert!(!is_non_public_ip("93.184.216.34".parse().unwrap()));
+        assert!(!is_non_public_ip("2606:2800:220:1:248:1893:25c8:1946".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn create_rule_rejects_invalid_destination() {
+        let state = Arc::new(AlertRulesState::new());
+        let result = create_alert_rule(
+            State(Arc::clone(&state)),
+            Json(CreateAlertRuleRequest {
+                name: "test-rule".into(),
+                event_type: CriticalEventType::HighErrorRate,
+                severity: AlertSeverity::Warning,
+                condition_description: "test".into(),
+                thresholds: AlertThresholds::default(),
+                channels: vec![AlertChannel::Webhook],
+                destinations: vec!["http://127.0.0.1/hook".into()],
                 enabled: true,
             }),
         )

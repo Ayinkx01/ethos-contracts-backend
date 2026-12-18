@@ -22,6 +22,7 @@ use axum::{
     http::StatusCode,
     Json,
 };
+use crate::auth::AuthPrincipal;
 use crate::clock::{Clock, SystemClock};
 use chrono::{DateTime, Utc};
 use reqwest::Client;
@@ -55,12 +56,80 @@ pub struct WebhookRegistration {
     /// Event types to deliver; empty = all event types.
     pub event_types: Vec<WebhookEventType>,
     /// HMAC secret used to sign payloads (optional).
+    ///
+    /// #1120: never serialized — the secret is only returned once, at creation
+    /// or rotation, via [`WebhookSecretResponse`].
+    #[serde(skip_serializing)]
     pub secret: Option<String>,
     /// Algorithm used for HMAC signing. Defaults to SHA-256.
     #[serde(default)]
     pub algorithm: SignatureAlgorithm,
     pub created_at: DateTime<Utc>,
     pub active: bool,
+    /// Principal that created this registration (#1119).
+    #[serde(default)]
+    pub owner: Option<String>,
+}
+
+/// Public view of a registration, returned by list responses (#1120).
+///
+/// Never contains the signing secret.
+#[derive(Debug, Clone, Serialize)]
+pub struct WebhookRegistrationView {
+    pub id: String,
+    pub url: String,
+    pub vault_id: Option<String>,
+    pub event_types: Vec<WebhookEventType>,
+    pub algorithm: SignatureAlgorithm,
+    pub created_at: DateTime<Utc>,
+    pub active: bool,
+    pub owner: Option<String>,
+}
+
+impl From<&WebhookRegistration> for WebhookRegistrationView {
+    fn from(reg: &WebhookRegistration) -> Self {
+        Self {
+            id: reg.id.clone(),
+            url: reg.url.clone(),
+            vault_id: reg.vault_id.clone(),
+            event_types: reg.event_types.clone(),
+            algorithm: reg.algorithm,
+            created_at: reg.created_at,
+            active: reg.active,
+            owner: reg.owner.clone(),
+        }
+    }
+}
+
+/// Response returned once at creation or rotation, carrying the signing secret.
+#[derive(Debug, Clone, Serialize)]
+pub struct WebhookSecretResponse {
+    pub id: String,
+    pub url: String,
+    pub vault_id: Option<String>,
+    pub event_types: Vec<WebhookEventType>,
+    pub algorithm: SignatureAlgorithm,
+    pub created_at: DateTime<Utc>,
+    pub active: bool,
+    pub owner: Option<String>,
+    /// The signing secret. Returned exactly once and never again.
+    pub secret: String,
+}
+
+impl WebhookSecretResponse {
+    fn from_registration(reg: &WebhookRegistration, secret: String) -> Self {
+        Self {
+            id: reg.id.clone(),
+            url: reg.url.clone(),
+            vault_id: reg.vault_id.clone(),
+            event_types: reg.event_types.clone(),
+            algorithm: reg.algorithm,
+            created_at: reg.created_at,
+            active: reg.active,
+            owner: reg.owner.clone(),
+            secret,
+        }
+    }
 }
 
 /// Request body for `POST /webhooks`.
@@ -150,16 +219,26 @@ impl Default for WebhookState {
 // ── Handlers ──────────────────────────────────────────────────────────────────
 
 /// `POST /webhooks` — register a new webhook endpoint.
+///
+/// Requires authentication (#1119). The registration is owned by the calling
+/// principal. The signing secret is returned exactly once in the 201 body
+/// (#1120).
 pub async fn register_webhook(
     State(state): State<Arc<WebhookState>>,
+    principal: AuthPrincipal,
     Json(body): Json<RegisterWebhookRequest>,
-) -> Result<(StatusCode, Json<WebhookRegistration>), (StatusCode, Json<serde_json::Value>)> {
+) -> Result<(StatusCode, Json<WebhookSecretResponse>), (StatusCode, Json<serde_json::Value>)> {
     if body.url.is_empty() {
         return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({ "error": "url must not be empty" })),
         ));
     }
+
+    let secret = body
+        .secret
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(generate_secret);
 
     let registration = WebhookRegistration {
         id: Uuid::new_v4().to_string(),
@@ -169,38 +248,59 @@ pub async fn register_webhook(
         // #351: every registration is given a signing secret so that *every*
         // outbound payload is HMAC-signed, even when the caller did not supply
         // one. The generated secret is returned in the response body once.
-        secret: Some(body.secret.filter(|s| !s.is_empty()).unwrap_or_else(generate_secret)),
+        secret: Some(secret.clone()),
         algorithm: body.algorithm,
         created_at: state.clock.now(),
         active: true,
+        owner: Some(principal.identity()),
     };
 
     let mut store = state.store.lock().unwrap_or_else(|p| p.into_inner());
     store.insert(registration.id.clone(), registration.clone());
 
-    Ok((StatusCode::CREATED, Json(registration)))
+    Ok((
+        StatusCode::CREATED,
+        Json(WebhookSecretResponse::from_registration(
+            &registration,
+            secret,
+        )),
+    ))
 }
 
-/// `GET /webhooks` — list all registered webhooks.
+/// `GET /webhooks` — list webhooks owned by the calling principal.
+///
+/// Secrets are never included in list responses (#1120).
 pub async fn list_webhooks(
     State(state): State<Arc<WebhookState>>,
-) -> Json<Vec<WebhookRegistration>> {
+    principal: AuthPrincipal,
+) -> Json<Vec<WebhookRegistrationView>> {
+    let caller = principal.identity();
     let store = state.store.lock().unwrap_or_else(|p| p.into_inner());
-    let webhooks: Vec<WebhookRegistration> = store.values().cloned().collect();
+    let webhooks: Vec<WebhookRegistrationView> = store
+        .values()
+        .filter(|wh| wh.owner.as_deref() == Some(caller.as_str()))
+        .map(WebhookRegistrationView::from)
+        .collect();
     Json(webhooks)
 }
 
-/// `DELETE /webhooks/:id` — deactivate a webhook.
+/// `DELETE /webhooks/:id` — deactivate a webhook owned by the caller.
+///
+/// Returns 404 when the registration does not exist or is owned by another
+/// principal (#1119).
 pub async fn delete_webhook(
     State(state): State<Arc<WebhookState>>,
+    principal: AuthPrincipal,
     Path(id): Path<String>,
 ) -> StatusCode {
+    let caller = principal.identity();
     let mut store = state.store.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(wh) = store.get_mut(&id) {
-        wh.active = false;
-        StatusCode::NO_CONTENT
-    } else {
-        StatusCode::NOT_FOUND
+    match store.get_mut(&id) {
+        Some(wh) if wh.owner.as_deref() == Some(caller.as_str()) => {
+            wh.active = false;
+            StatusCode::NO_CONTENT
+        }
+        _ => StatusCode::NOT_FOUND,
     }
 }
 
@@ -700,11 +800,37 @@ pub struct VerifyWebhookRequest {
 /// `POST /webhooks/verify` — verify a received webhook signature.
 ///
 /// Consumers can call this endpoint to check whether an incoming webhook
-/// request is authentic before processing it.
+/// request is authentic before processing it. Requires authentication (#1119).
+///
+/// When the caller owns at least one registration, the supplied secret must
+/// match one of the caller's own registrations; otherwise the request is
+/// rejected with 403 so one principal cannot probe another's secrets.
 pub async fn verify_webhook(
     State(state): State<Arc<WebhookState>>,
+    principal: AuthPrincipal,
     Json(body): Json<VerifyWebhookRequest>,
 ) -> (StatusCode, Json<VerificationResult>) {
+    let caller = principal.identity();
+    let owned_secrets: Vec<String> = {
+        let store = state.store.lock().unwrap_or_else(|p| p.into_inner());
+        store
+            .values()
+            .filter(|wh| wh.owner.as_deref() == Some(caller.as_str()))
+            .filter_map(|wh| wh.secret.clone())
+            .collect()
+    };
+
+    if !owned_secrets.is_empty() && !owned_secrets.iter().any(|s| s == &body.secret) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(VerificationResult {
+                valid: false,
+                algorithm: None,
+                reason: Some("secret does not belong to the calling principal".into()),
+            }),
+        );
+    }
+
     let result = verify_webhook_signature_at(
         &body.body,
         &body.secret,
@@ -770,21 +896,23 @@ fn generate_secret() -> String {
 ///
 /// Subsequent deliveries are signed with the new secret; signatures produced
 /// under the old secret no longer verify. The new secret is returned once.
+/// Requires authentication and ownership (#1119, #1120).
 pub async fn rotate_webhook_secret(
     State(state): State<Arc<WebhookState>>,
+    principal: AuthPrincipal,
     Path(id): Path<String>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<WebhookSecretResponse>, StatusCode> {
+    let caller = principal.identity();
     let mut store = state.store.lock().unwrap_or_else(|p| p.into_inner());
     match store.get_mut(&id) {
-        Some(wh) => {
+        Some(wh) if wh.owner.as_deref() == Some(caller.as_str()) => {
             let new_secret = generate_secret();
             wh.secret = Some(new_secret.clone());
-            Ok(Json(serde_json::json!({
-                "id": id,
-                "secret": new_secret,
-            })))
+            Ok(Json(WebhookSecretResponse::from_registration(
+                wh, new_secret,
+            )))
         }
-        None => Err(StatusCode::NOT_FOUND),
+        _ => Err(StatusCode::NOT_FOUND),
     }
 }
 
@@ -843,12 +971,12 @@ mod tests {
             algorithm: SignatureAlgorithm::Sha256,
         };
 
-        let (status, Json(reg)) = register_webhook(State(state), Json(req))
+        let (status, Json(reg)) = register_webhook(State(state), test_principal(), Json(req))
             .await
             .map_err(handler_err)?;
 
         assert_eq!(status, StatusCode::CREATED);
-        let secret = reg.secret.expect("registration must carry a signing secret");
+        let secret = reg.secret;
         assert!(secret.starts_with("whsec_"), "unexpected secret: {secret}");
         assert!(secret.len() > 16);
         Ok(())
@@ -883,19 +1011,20 @@ mod tests {
             secret: Some("original-secret".to_string()),
             algorithm: SignatureAlgorithm::Sha256,
         };
-        let (_, Json(reg)) = register_webhook(State(state.clone()), Json(req))
+        let (_, Json(reg)) = register_webhook(State(state.clone()), test_principal(), Json(req))
             .await
             .map_err(handler_err)?;
         let body = r#"{"event":"vault_created"}"#;
-        let old_sig = standard_signature_256(body, reg.secret.as_deref().ok_or("missing secret")?);
+        let old_sig = standard_signature_256(body, &reg.secret);
 
-        let Json(rot) = rotate_webhook_secret(State(state.clone()), Path(reg.id.clone()))
-            .await
-            .map_err(handler_err)?;
-        let new_secret = rot["secret"]
-            .as_str()
-            .ok_or("rotation response missing `secret`")?
-            .to_string();
+        let Json(rot) = rotate_webhook_secret(
+            State(state.clone()),
+            test_principal(),
+            Path(reg.id.clone()),
+        )
+        .await
+        .map_err(handler_err)?;
+        let new_secret = rot.secret;
         assert_ne!(new_secret, "original-secret");
 
         let stored = state
@@ -944,6 +1073,7 @@ mod tests {
             algorithm: SignatureAlgorithm::Sha512,
             created_at: SystemClock.now(),
             active: true,
+            owner: None,
         };
 
         attempt_delivery(
@@ -987,6 +1117,7 @@ mod tests {
             algorithm: SignatureAlgorithm::Sha256,
             created_at: SystemClock.now(),
             active: true,
+            owner: None,
         };
 
         attempt_delivery(
@@ -1205,7 +1336,7 @@ mod tests {
             algorithm: SignatureAlgorithm::Sha256,
         };
 
-        let (status, Json(reg)) = register_webhook(State(state.clone()), Json(req))
+        let (status, Json(reg)) = register_webhook(State(state.clone()), test_principal(), Json(req))
             .await
             .map_err(handler_err)?;
 
@@ -1234,7 +1365,7 @@ mod tests {
             algorithm: SignatureAlgorithm::Sha256,
         };
 
-        let result = register_webhook(State(state), Json(req)).await;
+        let result = register_webhook(State(state), test_principal(), Json(req)).await;
         assert!(result.is_err());
     }
 
@@ -1250,12 +1381,12 @@ mod tests {
                 secret: None,
                 algorithm: SignatureAlgorithm::Sha256,
             };
-            let _ = register_webhook(State(state.clone()), Json(req))
+            let _ = register_webhook(State(state.clone()), test_principal(), Json(req))
                 .await
                 .map_err(handler_err)?;
         }
 
-        let Json(webhooks) = list_webhooks(State(state)).await;
+        let Json(webhooks) = list_webhooks(State(state), test_principal()).await;
         assert_eq!(webhooks.len(), 3);
         Ok(())
     }
@@ -1271,11 +1402,16 @@ mod tests {
             algorithm: SignatureAlgorithm::Sha256,
         };
 
-        let (_, Json(reg)) = register_webhook(State(state.clone()), Json(req))
+        let (_, Json(reg)) = register_webhook(State(state.clone()), test_principal(), Json(req))
             .await
             .map_err(handler_err)?;
 
-        let status = delete_webhook(State(state.clone()), Path(reg.id.clone())).await;
+        let status = delete_webhook(
+            State(state.clone()),
+            test_principal(),
+            Path(reg.id.clone()),
+        )
+        .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
 
         let stored = state.store.lock().unwrap_or_else(|p| p.into_inner());
@@ -1286,7 +1422,12 @@ mod tests {
     #[tokio::test]
     async fn test_delete_nonexistent_webhook_returns_not_found() {
         let state = Arc::new(WebhookState::new());
-        let status = delete_webhook(State(state), Path("nonexistent".to_string())).await;
+        let status = delete_webhook(
+            State(state),
+            test_principal(),
+            Path("nonexistent".to_string()),
+        )
+        .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
@@ -1302,7 +1443,7 @@ mod tests {
             secret: None,
             algorithm: SignatureAlgorithm::Sha256,
         };
-        let _ = register_webhook(State(state.clone()), Json(req1))
+        let _ = register_webhook(State(state.clone()), test_principal(), Json(req1))
             .await
             .map_err(handler_err)?;
 
@@ -1314,7 +1455,7 @@ mod tests {
             secret: None,
             algorithm: SignatureAlgorithm::Sha256,
         };
-        let _ = register_webhook(State(state.clone()), Json(req2))
+        let _ = register_webhook(State(state.clone()), test_principal(), Json(req2))
             .await
             .map_err(handler_err)?;
 
@@ -1355,7 +1496,7 @@ mod tests {
             secret: None,
             algorithm: SignatureAlgorithm::Sha256,
         };
-        let _ = register_webhook(State(state.clone()), Json(req))
+        let _ = register_webhook(State(state.clone()), test_principal(), Json(req))
             .await
             .map_err(handler_err)?;
 
@@ -1398,7 +1539,8 @@ mod tests {
         };
 
         let state = Arc::new(WebhookState::new());
-        let (status, Json(result)) = verify_webhook(State(state), Json(req)).await;
+        let (status, Json(result)) =
+            verify_webhook(State(state), test_principal(), Json(req)).await;
 
         assert_eq!(status, StatusCode::OK);
         assert!(result.valid);
@@ -1419,7 +1561,8 @@ mod tests {
         };
 
         let state = Arc::new(WebhookState::new());
-        let (status, Json(result)) = verify_webhook(State(state), Json(req)).await;
+        let (status, Json(result)) =
+            verify_webhook(State(state), test_principal(), Json(req)).await;
 
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert!(!result.valid);
@@ -1437,11 +1580,16 @@ mod tests {
             secret: None,
             algorithm: SignatureAlgorithm::Sha256,
         };
-        let (_, Json(reg)) = register_webhook(State(state.clone()), Json(req))
+        let (_, Json(reg)) = register_webhook(State(state.clone()), test_principal(), Json(req))
             .await
             .map_err(handler_err)?;
 
-        let _ = delete_webhook(State(state.clone()), Path(reg.id.clone())).await;
+        let _ = delete_webhook(
+            State(state.clone()),
+            test_principal(),
+            Path(reg.id.clone()),
+        )
+        .await;
 
         // Deactivated webhooks should not match
         let matching: Vec<WebhookRegistration> = {
@@ -1504,14 +1652,150 @@ mod tests {
                 algorithm: SignatureAlgorithm::Sha256,
             };
 
-            let (_, Json(reg)) = register_webhook(State(state.clone()), Json(req))
+            let (_, Json(reg)) = register_webhook(State(state.clone()), test_principal(), Json(req))
                 .await
                 .map_err(handler_err)?;
 
-            let secret = reg.secret.ok_or("registration must carry a signing secret")?;
+            let secret = reg.secret;
             assert!(secret.starts_with("whsec_"), "secret should have whsec_ prefix");
             assert!(secret.len() > 30, "secret should be long enough");
         }
+        Ok(())
+    }
+
+    // ── #1119 / #1120: auth, ownership, and secret exposure ──────────────────
+
+    fn test_principal() -> AuthPrincipal {
+        AuthPrincipal::ApiKey("test-api-key".to_string())
+    }
+
+    fn other_principal() -> AuthPrincipal {
+        AuthPrincipal::ApiKey("other-api-key".to_string())
+    }
+
+    #[tokio::test]
+    async fn test_list_webhooks_omits_secrets() -> TestResult {
+        let state = Arc::new(WebhookState::new());
+        let req = RegisterWebhookRequest {
+            url: "https://example.test/hook".to_string(),
+            vault_id: None,
+            event_types: vec![],
+            secret: None,
+            algorithm: SignatureAlgorithm::Sha256,
+        };
+        let _ = register_webhook(State(state.clone()), test_principal(), Json(req))
+            .await
+            .map_err(handler_err)?;
+
+        let Json(webhooks) = list_webhooks(State(state), test_principal()).await;
+        let json = serde_json::to_value(&webhooks)?;
+        assert_eq!(json.as_array().map(|a| a.len()), Some(1));
+        assert!(
+            json[0].get("secret").is_none(),
+            "list response must not contain a secret field: {json}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_list_webhooks_scoped_to_owner() -> TestResult {
+        let state = Arc::new(WebhookState::new());
+        let req = RegisterWebhookRequest {
+            url: "https://example.test/hook".to_string(),
+            vault_id: None,
+            event_types: vec![],
+            secret: None,
+            algorithm: SignatureAlgorithm::Sha256,
+        };
+        let _ = register_webhook(State(state.clone()), test_principal(), Json(req))
+            .await
+            .map_err(handler_err)?;
+
+        let Json(mine) = list_webhooks(State(state.clone()), test_principal()).await;
+        assert_eq!(mine.len(), 1);
+
+        let Json(theirs) = list_webhooks(State(state), other_principal()).await;
+        assert!(theirs.is_empty(), "other principals must not see registrations");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_delete_webhook_scoped_to_owner() -> TestResult {
+        let state = Arc::new(WebhookState::new());
+        let req = RegisterWebhookRequest {
+            url: "https://example.test/hook".to_string(),
+            vault_id: None,
+            event_types: vec![],
+            secret: None,
+            algorithm: SignatureAlgorithm::Sha256,
+        };
+        let (_, Json(reg)) = register_webhook(State(state.clone()), test_principal(), Json(req))
+            .await
+            .map_err(handler_err)?;
+
+        let status = delete_webhook(
+            State(state.clone()),
+            other_principal(),
+            Path(reg.id.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let stored = state.store.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(stored.get(&reg.id).ok_or("registration missing")?.active);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_verify_webhook_rejects_other_principals_secret() -> TestResult {
+        let state = Arc::new(WebhookState::new());
+        let req = RegisterWebhookRequest {
+            url: "https://example.test/hook".to_string(),
+            vault_id: None,
+            event_types: vec![],
+            secret: Some("owned-secret".to_string()),
+            algorithm: SignatureAlgorithm::Sha256,
+        };
+        let _ = register_webhook(State(state.clone()), test_principal(), Json(req))
+            .await
+            .map_err(handler_err)?;
+
+        let body = r#"{"amount":100}"#;
+        let sig = sign_payload_with_algorithm(body, "owned-secret", SignatureAlgorithm::Sha256);
+        let verify_req = VerifyWebhookRequest {
+            body: body.to_string(),
+            secret: "owned-secret".to_string(),
+            signature: sig,
+            timestamp: Some(ts_now()),
+        };
+
+        let (status, _) =
+            verify_webhook(State(state), other_principal(), Json(verify_req)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_rotate_secret_scoped_to_owner() -> TestResult {
+        let state = Arc::new(WebhookState::new());
+        let req = RegisterWebhookRequest {
+            url: "https://example.test/hook".to_string(),
+            vault_id: None,
+            event_types: vec![],
+            secret: None,
+            algorithm: SignatureAlgorithm::Sha256,
+        };
+        let (_, Json(reg)) = register_webhook(State(state.clone()), test_principal(), Json(req))
+            .await
+            .map_err(handler_err)?;
+
+        let result = rotate_webhook_secret(
+            State(state),
+            other_principal(),
+            Path(reg.id.clone()),
+        )
+        .await;
+        assert!(result.is_err());
         Ok(())
     }
 }
