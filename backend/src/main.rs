@@ -724,9 +724,15 @@ async fn main() {
     );
 
     let scheduler_db = Arc::clone(&db);
-    tokio::spawn(async move {
-        scheduler::run(scheduler_db).await;
-    });
+    ethos_protocol_backend::task_supervisor::spawn_supervised(
+        "scheduler",
+        move || {
+            let scheduler_db = Arc::clone(&scheduler_db);
+            async move {
+                scheduler::run(scheduler_db).await;
+            }
+        },
+    );
 
     let vault_store = create_vault_store();
     let event_store = create_event_store();
@@ -750,9 +756,17 @@ async fn main() {
 
     let scaling_metrics = Arc::clone(&metrics);
     let scaling_scaler = Arc::clone(&scaler);
-    tokio::spawn(async move {
-        predictive_scaling::run(scaling_scaler, scaling_metrics, Duration::from_secs(300)).await;
-    });
+    ethos_protocol_backend::task_supervisor::spawn_supervised(
+        "predictive_scaling",
+        move || {
+            let scaling_metrics = Arc::clone(&scaling_metrics);
+            let scaling_scaler = Arc::clone(&scaling_scaler);
+            async move {
+                predictive_scaling::run(scaling_scaler, scaling_metrics, Duration::from_secs(300))
+                    .await;
+            }
+        },
+    );
 
     let degradation_state = Arc::new(DegradationState::new(Arc::clone(&db)));
 
