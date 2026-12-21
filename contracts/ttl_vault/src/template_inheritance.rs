@@ -846,7 +846,7 @@ mod tests {
             // Consume template id 0 (the root sentinel) first so the cyclic
             // templates get non-zero ids; a cycle through id 0 could never be
             // detected because 0 means "no parent".
-            create_template(&env, name.clone(), data.clone(), 0, overrides.clone()).unwrap();
+            create_template(&env, name.clone(), data.clone(), 0, overrides.clone());
             let a =
                 create_template(&env, name.clone(), data.clone(), 0, overrides.clone()).unwrap();
             let b =
@@ -879,7 +879,7 @@ mod tests {
             // Consume template id 0 (the root sentinel) first so the cyclic
             // templates get non-zero ids; a cycle through id 0 could never be
             // detected because 0 means "no parent".
-            create_template(&env, name.clone(), data.clone(), 0, overrides.clone()).unwrap();
+            create_template(&env, name.clone(), data.clone(), 0, overrides.clone());
             let a =
                 create_template(&env, name.clone(), data.clone(), 0, overrides.clone()).unwrap();
             let b =
@@ -912,7 +912,7 @@ mod tests {
             // Consume template id 0 (the root sentinel) first so the cyclic
             // templates get non-zero ids; id 0 means "no parent", so a cycle
             // through it would be indistinguishable from reaching the root.
-            create_template(&env, name.clone(), data.clone(), 0, overrides.clone()).unwrap();
+            create_template(&env, name.clone(), data.clone(), 0, overrides.clone());
             let a =
                 create_template(&env, name.clone(), data.clone(), 0, overrides.clone()).unwrap();
             let b =

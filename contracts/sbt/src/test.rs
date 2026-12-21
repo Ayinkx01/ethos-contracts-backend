@@ -8,9 +8,8 @@ fn setup() -> (Env, Address, Address, SbtContractClient<'static>) {
     env.mock_all_auths();
     let admin = Address::generate(&env);
     let owner = Address::generate(&env);
-    let id = env.register_contract(None, SbtContract);
+    let id = env.register(SbtContract, (&admin,));
     let client = SbtContractClient::new(&env, &id);
-    client.initialize(&admin);
     let client: SbtContractClient<'static> = unsafe { core::mem::transmute(client) };
     (env, admin, owner, client)
 }

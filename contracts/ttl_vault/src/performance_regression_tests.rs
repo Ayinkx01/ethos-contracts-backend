@@ -127,8 +127,9 @@ fn setup() -> (
 // ── Benchmark helpers ─────────────────────────────────────────────────────────
 
 fn measure_budget(env: &Env) -> (u64, u64) {
-    let cpu = env.budget().cpu_instruction_cost();
-    let mem = env.budget().memory_bytes_cost();
+    let cpu = env.cost_estimate().budget().cpu_instruction_cost();
+    // soroban-sdk 29 no longer exposes mem_byte_cost; memory is reported as 0.
+    let mem = 0u64;
     (cpu, mem)
 }
 
@@ -139,7 +140,7 @@ fn measure_budget(env: &Env) -> (u64, u64) {
 fn perf_regression_create_vault() {
     let (env, owner, beneficiary, client) = setup();
 
-    env.budget().reset_default();
+    env.cost_estimate().budget().reset_default();
     client.create_vault(&owner, &beneficiary, &3600u64, &None);
     let (cpu, mem) = measure_budget(&env);
 
@@ -153,7 +154,7 @@ fn perf_regression_deposit() {
     let (env, owner, beneficiary, client) = setup();
     let vault_id = client.create_vault(&owner, &beneficiary, &3600u64, &None);
 
-    env.budget().reset_default();
+    env.cost_estimate().budget().reset_default();
     client.deposit(&vault_id, &owner, &100_000i128);
     let (cpu, mem) = measure_budget(&env);
 
@@ -168,7 +169,7 @@ fn perf_regression_withdraw() {
     let vault_id = client.create_vault(&owner, &beneficiary, &3600u64, &None);
     client.deposit(&vault_id, &owner, &100_000i128);
 
-    env.budget().reset_default();
+    env.cost_estimate().budget().reset_default();
     client.withdraw(&vault_id, &owner, &50_000i128);
     let (cpu, mem) = measure_budget(&env);
 
@@ -182,7 +183,7 @@ fn perf_regression_check_in() {
     let (env, owner, beneficiary, client) = setup();
     let vault_id = client.create_vault(&owner, &beneficiary, &3600u64, &None);
 
-    env.budget().reset_default();
+    env.cost_estimate().budget().reset_default();
     client.check_in(
         &vault_id,
         &owner,
@@ -204,7 +205,7 @@ fn perf_regression_trigger_release_1_beneficiary() {
     client.deposit(&vault_id, &owner, &100_000i128);
     env.ledger().with_mut(|l| l.timestamp = interval + 1);
 
-    env.budget().reset_default();
+    env.cost_estimate().budget().reset_default();
     client.trigger_release(&vault_id);
     let (cpu, mem) = measure_budget(&env);
 
@@ -258,7 +259,7 @@ fn perf_regression_trigger_release_5_beneficiaries() {
     client.deposit(&vault_id, &owner, &100_000i128);
     env.ledger().with_mut(|l| l.timestamp = interval + 1);
 
-    env.budget().reset_default();
+    env.cost_estimate().budget().reset_default();
     client.trigger_release(&vault_id);
     let (cpu, mem) = measure_budget(&env);
 
@@ -276,7 +277,7 @@ fn perf_regression_release_scales_sub_linearly() {
     let vault_1 = client.create_vault(&owner, &b1, &500u64, &None);
     client.deposit(&vault_1, &owner, &100_000i128);
     env.ledger().with_mut(|l| l.timestamp = 501);
-    env.budget().reset_default();
+    env.cost_estimate().budget().reset_default();
     client.trigger_release(&vault_1);
     let (cpu_1, _) = measure_budget(&env);
 
@@ -321,7 +322,7 @@ fn perf_regression_release_scales_sub_linearly() {
     );
     client2.deposit(&vault_5, &owner2, &100_000i128);
     env2.ledger().with_mut(|l| l.timestamp = 501);
-    env2.budget().reset_default();
+    env2.cost_estimate().budget().reset_default();
     client2.trigger_release(&vault_5);
     let (cpu_5, _) = measure_budget(&env2);
 

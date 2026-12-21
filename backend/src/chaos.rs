@@ -110,6 +110,24 @@ impl LatencyInjector {
         let extra = rand::thread_rng().gen_range(0..=span_nanos);
         self.min + Duration::from_nanos(extra)
     }
+
+    /// Async variant of [`FaultInjector::inject`] that awaits
+    /// `tokio::time::sleep` instead of blocking the current thread, so a
+    /// Tokio worker is yielded to other tasks for the duration of the delay.
+    pub async fn inject_async(&self) -> Result<(), String> {
+        self.calls_total.fetch_add(1, Ordering::SeqCst);
+        let delay = self.sample_delay();
+        tokio::time::sleep(delay).await;
+        if delay > self.timeout {
+            self.faults_injected.fetch_add(1, Ordering::SeqCst);
+            Err(format!(
+                "chaos: call took {delay:?}, exceeding timeout {:?}",
+                self.timeout
+            ))
+        } else {
+            Ok(())
+        }
+    }
 }
 
 impl FaultInjector for LatencyInjector {
@@ -117,6 +135,8 @@ impl FaultInjector for LatencyInjector {
         "latency_injection"
     }
 
+    /// Synchronous path for non-async callers; blocks the current thread.
+    /// Prefer [`LatencyInjector::inject_async`] inside Tokio tasks.
     fn inject(&self) -> Result<(), String> {
         self.calls_total.fetch_add(1, Ordering::SeqCst);
         let delay = self.sample_delay();
@@ -488,6 +508,59 @@ mod tests {
 
         assert_eq!(result.calls_to_dependency, 10);
         assert!(result.attempts == 10);
+    }
+
+    /// #1139: an injected latency must not block the Tokio worker, so other
+    /// concurrent tasks keep making progress while the delay is in flight.
+    #[tokio::test]
+    async fn latency_injection_does_not_block_concurrent_requests() {
+        use std::sync::Arc;
+
+        let injector = Arc::new(LatencyInjector::new(
+            Duration::from_millis(300),
+            Duration::from_millis(300),
+            Duration::from_secs(5),
+        ));
+
+        let start = std::time::Instant::now();
+
+        // Spawn the delayed call first so it is already sleeping when the
+        // concurrent requests run.
+        let delayed = {
+            let injector = Arc::clone(&injector);
+            tokio::spawn(async move { injector.inject_async().await })
+        };
+
+        // Give the delayed task a chance to enter its sleep.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let mut handles = Vec::new();
+        for _ in 0..5 {
+            let injector = Arc::clone(&injector);
+            handles.push(tokio::spawn(async move {
+                // A short, non-delayed operation that must complete while the
+                // 300ms delay is still pending.
+                let _ = injector.calls_total();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }));
+        }
+
+        for handle in handles {
+            handle.await.expect("concurrent task panicked");
+        }
+        let concurrent_elapsed = start.elapsed();
+
+        assert!(
+            concurrent_elapsed < Duration::from_millis(250),
+            "concurrent requests should finish before the injected delay elapses, took {concurrent_elapsed:?}"
+        );
+
+        let delayed_outcome = delayed.await.expect("delayed task panicked");
+        assert!(delayed_outcome.is_ok(), "delay within timeout should succeed");
+        assert!(
+            start.elapsed() >= Duration::from_millis(300),
+            "the delayed call should still have waited out its full delay"
+        );
     }
 
     #[test]

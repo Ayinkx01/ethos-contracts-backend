@@ -475,9 +475,14 @@ impl TtlVaultContract {
     /// * `ContractError::AlreadyReleased` - If vault is not in Released status
     /// * `ContractError::NothingToClaimYet` - If no missed installments to catch up on
     /// * `ContractError::VestingAlreadyComplete` - If all installments already claimed
-    pub fn claim_catchup_vesting(env: Env, vault_id: u64) -> Result<i128, ContractError> {
+    pub fn claim_catchup_vesting(
+        env: Env,
+        vault_id: u64,
+        caller: Address,
+    ) -> Result<i128, ContractError> {
         Self::assert_not_paused(&env);
         let mut vault = Self::load_vault(&env, vault_id);
+        Self::assert_payout_caller(&vault, &caller, &vault.beneficiary)?;
 
         if vault.status != ReleaseStatus::Released {
             return Err(ContractError::AlreadyReleased);
@@ -538,36 +543,15 @@ impl TtlVaultContract {
         if vault.balance < amount {
             return Err(ContractError::InsufficientBalance);
         }
+        // Issue #1053: the vault's spending limit caps catch-up claims too.
+        Self::ensure_within_spending_limit(&vault, amount)?;
 
-        let token_client = token::Client::new(&env, &vault.token_address);
-
-        if vault.beneficiaries.is_empty() {
-            crate::aml::require_compliant(&env, &vault.beneficiary);
-            token_client.transfer(&env.current_contract_address(), &vault.beneficiary, &amount);
+        Self::pay_installment_to_beneficiaries(&env, &vault, amount, &mut |recipient, share| {
             env.events().publish(
                 (VESTING_CATCHUP_CLAIMED_TOPIC, vault_id),
-                (vault.beneficiary.clone(), amount, claimable),
+                (recipient.clone(), share, claimable),
             );
-        } else {
-            let mut distributed: i128 = 0;
-            let last_idx = vault.beneficiaries.len() - 1;
-            for (i, entry) in vault.beneficiaries.iter().enumerate() {
-                let share = if i as u32 == last_idx {
-                    amount - distributed
-                } else {
-                    amount * (entry.bps as i128) / 10_000
-                };
-                if share > 0 {
-                    crate::aml::require_compliant(&env, &entry.address);
-                    token_client.transfer(&env.current_contract_address(), &entry.address, &share);
-                }
-                distributed += share;
-                env.events().publish(
-                    (VESTING_CATCHUP_CLAIMED_TOPIC, vault_id),
-                    (entry.address.clone(), share, claimable),
-                );
-            }
-        }
+        });
 
         vault.balance -= amount;
         schedule.claimed_installments = new_claimed;
@@ -657,9 +641,14 @@ impl TtlVaultContract {
     /// * `ContractError::NothingToClaimYet` - If no installments available
     /// * `ContractError::VestingAlreadyComplete` - If all installments already claimed
     /// * `ContractError::InsufficientBalance` - If vault balance is too low for bonus
-    pub fn claim_with_bonus(env: Env, vault_id: u64) -> Result<i128, ContractError> {
+    pub fn claim_with_bonus(
+        env: Env,
+        vault_id: u64,
+        caller: Address,
+    ) -> Result<i128, ContractError> {
         Self::assert_not_paused(&env);
         let mut vault = Self::load_vault(&env, vault_id);
+        Self::assert_payout_caller(&vault, &caller, &vault.beneficiary)?;
 
         if vault.status != ReleaseStatus::Released {
             return Err(ContractError::AlreadyReleased);
@@ -704,8 +693,19 @@ impl TtlVaultContract {
         let base_amount = if unlocked >= schedule.num_installments {
             vault.balance
         } else {
-            per_installment * claimable as i128
+            per_installment
+                .checked_mul(claimable as i128)
+                .ok_or(ContractError::InvalidAmount)?
         };
+
+        // Reject zero-value claims explicitly instead of emitting a claim event
+        // and transferring nothing (Issue #1062).
+        if vault.balance <= 0 {
+            return Err(ContractError::InsufficientBalance);
+        }
+        if base_amount <= 0 {
+            return Err(ContractError::InvalidAmount);
+        }
 
         // Determine if all claimable installments are on time.
         // An installment i (1-based from claimed+1) is on time if:
@@ -721,57 +721,43 @@ impl TtlVaultContract {
             }
         }
 
+        // Checked arithmetic so an overflow surfaces as a contract error rather
+        // than aborting the transaction (Issue #1061).
         let bonus = if all_on_time {
-            base_amount * bonus_cfg.bonus_bps as i128 / 10_000
+            base_amount
+                .checked_mul(bonus_cfg.bonus_bps as i128)
+                .map(|scaled| scaled / 10_000)
+                .ok_or(ContractError::InvalidAmount)?
         } else {
             0
         };
 
-        let total_amount = base_amount + bonus;
+        let total_amount = base_amount
+            .checked_add(bonus)
+            .ok_or(ContractError::InvalidAmount)?;
 
         if vault.balance < total_amount {
-            // If vault can't cover the bonus, pay base only
+            // If vault can't cover the bonus, pay base only. Both `base_amount`
+            // and `vault.balance` are positive (checked above), so `fallback` is
+            // always a positive payout (Issue #1062).
             let fallback = base_amount.min(vault.balance);
             if vault.balance < fallback {
                 return Err(ContractError::InsufficientBalance);
             }
+            // Issue #1053: the vault's spending limit caps bonus claims too.
+            Self::ensure_within_spending_limit(&vault, fallback)?;
             // Pay base without bonus
-            let token_client = token::Client::new(&env, &vault.token_address);
-            if vault.beneficiaries.is_empty() {
-                crate::aml::require_compliant(&env, &vault.beneficiary);
-                token_client.transfer(
-                    &env.current_contract_address(),
-                    &vault.beneficiary,
-                    &fallback,
-                );
-                env.events().publish(
-                    (VESTING_BONUS_CLAIMED_TOPIC, vault_id),
-                    (vault.beneficiary.clone(), fallback, 0i128),
-                );
-            } else {
-                let mut distributed: i128 = 0;
-                let last_idx = vault.beneficiaries.len() - 1;
-                for (i, entry) in vault.beneficiaries.iter().enumerate() {
-                    let share = if i as u32 == last_idx {
-                        fallback - distributed
-                    } else {
-                        fallback * (entry.bps as i128) / 10_000
-                    };
-                    if share > 0 {
-                        crate::aml::require_compliant(&env, &entry.address);
-                        token_client.transfer(
-                            &env.current_contract_address(),
-                            &entry.address,
-                            &share,
-                        );
-                    }
-                    distributed += share;
+            Self::pay_installment_to_beneficiaries(
+                &env,
+                &vault,
+                fallback,
+                &mut |recipient, share| {
                     env.events().publish(
                         (VESTING_BONUS_CLAIMED_TOPIC, vault_id),
-                        (entry.address.clone(), share, 0i128),
+                        (recipient.clone(), share, 0i128),
                     );
-                }
-            }
+                },
+            );
             vault.balance -= fallback;
             schedule.claimed_installments = unlocked;
             Self::save_vault(&env, vault_id, &vault);
@@ -787,44 +773,28 @@ impl TtlVaultContract {
             return Ok(fallback);
         }
 
-        let token_client = token::Client::new(&env, &vault.token_address);
+        // Issue #1053: the spending limit applies to the bonus-inclusive payout.
+        Self::ensure_within_spending_limit(&vault, total_amount)?;
 
-        if vault.beneficiaries.is_empty() {
-            crate::aml::require_compliant(&env, &vault.beneficiary);
-            token_client.transfer(
-                &env.current_contract_address(),
-                &vault.beneficiary,
-                &total_amount,
-            );
-            env.events().publish(
-                (VESTING_BONUS_CLAIMED_TOPIC, vault_id),
-                (vault.beneficiary.clone(), total_amount, bonus),
-            );
-        } else {
-            let mut distributed: i128 = 0;
-            let last_idx = vault.beneficiaries.len() - 1;
-            for (i, entry) in vault.beneficiaries.iter().enumerate() {
-                let share = if i as u32 == last_idx {
-                    total_amount - distributed
-                } else {
-                    total_amount * (entry.bps as i128) / 10_000
-                };
-                if share > 0 {
-                    crate::aml::require_compliant(&env, &entry.address);
-                    token_client.transfer(&env.current_contract_address(), &entry.address, &share);
-                }
-                distributed += share;
-                let entry_bonus = if all_on_time {
+        let single = vault.beneficiaries.is_empty();
+        Self::pay_installment_to_beneficiaries(
+            &env,
+            &vault,
+            total_amount,
+            &mut |recipient, share| {
+                let entry_bonus = if single {
+                    bonus
+                } else if all_on_time {
                     share * bonus_cfg.bonus_bps as i128 / (10_000 + bonus_cfg.bonus_bps as i128)
                 } else {
                     0
                 };
                 env.events().publish(
                     (VESTING_BONUS_CLAIMED_TOPIC, vault_id),
-                    (entry.address.clone(), share, entry_bonus),
+                    (recipient.clone(), share, entry_bonus),
                 );
-            }
-        }
+            },
+        );
 
         vault.balance -= total_amount;
         schedule.claimed_installments = unlocked;
@@ -1723,6 +1693,7 @@ impl TtlVaultContract {
             return Err(ContractError::NotOwner);
         }
         composition_rules::set_slice_rules(&env, slice_id, rule_ids);
+        crate::state_events::emit_state_changed(&env, Some(vault_id), Some(caller.clone()), "slice_rules");
         Ok(())
     }
 
@@ -1735,9 +1706,9 @@ impl TtlVaultContract {
         env: Env,
         slice_id: u64,
         slice_data: Bytes,
-    ) -> composition_rules::ValidationResult {
+    ) -> Result<composition_rules::ValidationResult, ContractError> {
         composition_rules::validate_slice_with_rules(&env, slice_id, &slice_data)
-            .unwrap_or_else(|_| panic_with_error!(&env, ContractError::InvalidSlice))
+            .map_err(|_| ContractError::CompositionRuleConflict)
     }
 
     /// Retrieve a single composition rule by ID.
@@ -1846,6 +1817,7 @@ impl TtlVaultContract {
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        crate::state_events::emit_state_changed(&env, None, None, "credential_state");
     }
 
     /// Get the current lifecycle state of a credential.
@@ -2181,5 +2153,194 @@ impl TtlVaultContract {
             primary_slice_id,
             backup_slice_id,
         ))
+    }
+
+    /// Sets a spending limit on a vault, capping the amount released per `trigger_release` call.
+    ///
+    /// Owner-only. Pass `None` to remove the limit.
+    ///
+    /// # Arguments
+    /// * `env` - The Soroban environment
+    /// * `vault_id` - The unique identifier of the vault
+    /// * `limit` - `Some(amount)` to set a limit, `None` to remove it
+    ///
+    /// # Panics
+    /// * Panics if the caller is not the vault owner
+    /// * Panics if `limit` is `Some(0)` or negative
+    pub fn set_spending_limit(env: Env, vault_id: u64, limit: Option<i128>) {
+        let mut vault = Self::load_vault(&env, vault_id);
+        vault.owner.require_auth();
+        if let Some(l) = limit {
+            if l <= 0 {
+                panic_with_error!(&env, ContractError::InvalidAmount);
+            }
+        }
+        vault.spending_limit = limit;
+        Self::save_vault(&env, vault_id, &vault);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        env.events()
+            .publish((SET_SPENDING_LIMIT_TOPIC, vault_id), limit);
+    }
+
+    /// Sets the burn percentage for a vault (0-10000 basis points).
+    /// Owner-only. Pass 0 to disable burning.
+    ///
+    /// # Arguments
+    /// * `env` - The Soroban environment
+    /// * `vault_id` - The unique identifier of the vault
+    /// * `percentage` - Burn percentage in basis points (0-10_000)
+    ///
+    /// # Panics
+    /// * Panics if the caller is not the vault owner
+    /// * Panics if `percentage` > 10_000
+    pub fn set_burn_percentage(env: Env, vault_id: u64, percentage: u32) {
+        let mut vault = Self::load_vault(&env, vault_id);
+        vault.owner.require_auth();
+        if percentage > 10_000 {
+            panic_with_error!(&env, ContractError::InvalidAmount);
+        }
+        vault.burn_percentage = percentage;
+        Self::save_vault(&env, vault_id, &vault);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        env.events()
+            .publish((SET_BURN_PERCENTAGE_TOPIC, vault_id), percentage);
+    }
+
+    /// Temporarily borrows TTL from a lender vault to extend a borrower vault's expiry.
+    ///
+    /// The lender's remaining TTL is reduced by `borrow_seconds`; the borrower's
+    /// `last_check_in` is extended by the same amount. Only the borrower vault owner
+    /// may call this. A `TtlBorrowRecord` is stored for auditability and repayment.
+    ///
+    /// # Errors
+    /// * `Paused`              - contract is paused
+    /// * `NotOwner`            - caller is not borrower vault owner
+    /// * `AlreadyReleased`     - either vault is not Locked
+    /// * `InvalidAmount`       - borrow_seconds is 0 or vaults are the same
+    /// * `InsufficientBalance` - lender does not have enough remaining TTL
+    pub fn borrow_ttl(
+        env: Env,
+        borrower_vault_id: u64,
+        lender_vault_id: u64,
+        caller: Address,
+        borrow_seconds: u64,
+    ) -> Result<(), ContractError> {
+        if Self::load_paused(&env) {
+            return Err(ContractError::Paused);
+        }
+        caller.require_auth();
+        if borrow_seconds == 0 || borrower_vault_id == lender_vault_id {
+            return Err(ContractError::InvalidAmount);
+        }
+        let mut borrower = Self::load_vault(&env, borrower_vault_id);
+        if caller != borrower.owner {
+            return Err(ContractError::NotOwner);
+        }
+        if borrower.status != ReleaseStatus::Locked {
+            return Err(ContractError::AlreadyReleased);
+        }
+        let mut lender = Self::load_vault(&env, lender_vault_id);
+        if lender.status != ReleaseStatus::Locked {
+            return Err(ContractError::AlreadyReleased);
+        }
+        let now = env.ledger().timestamp();
+        let lender_deadline = lender.last_check_in + lender.check_in_interval;
+        let lender_remaining = lender_deadline.saturating_sub(now);
+        if lender_remaining <= borrow_seconds {
+            return Err(ContractError::InsufficientBalance);
+        }
+        borrower.last_check_in = borrower.last_check_in.saturating_add(borrow_seconds);
+        lender.last_check_in = lender.last_check_in.saturating_sub(borrow_seconds);
+        let record = TtlBorrowRecord {
+            lender_vault_id,
+            borrower_vault_id,
+            borrowed_seconds: borrow_seconds,
+            borrowed_at: now,
+            repaid: false,
+        };
+        let key = DataKey::TtlBorrow(borrower_vault_id);
+        let ttl = vault_ttl_ledgers(borrower.check_in_interval);
+        env.storage().persistent().set(&key, &record);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, VAULT_TTL_THRESHOLD, ttl);
+        Self::save_vault(&env, borrower_vault_id, &borrower);
+        Self::save_vault(&env, lender_vault_id, &lender);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        env.events().publish(
+            (TTL_BORROW_TOPIC, borrower_vault_id),
+            (lender_vault_id, borrow_seconds, now),
+        );
+        Ok(())
+    }
+
+    /// Repays a TTL borrow, restoring the lender vault's TTL.
+    ///
+    /// The lender's check-in is moved forward by the borrowed amount, but never
+    /// past `now + max_ttl_seconds - check_in_interval`. That is the latest
+    /// check-in that keeps the lender's deadline within the same bound that
+    /// `check_in` enforces. The check-in is never moved backwards.
+    ///
+    /// # Errors
+    /// * `NotOwner`               - caller is not borrower vault owner
+    /// * `TtlBorrowNotFound`      - no borrow record exists
+    /// * `TtlBorrowAlreadyRepaid` - borrow was already repaid
+    /// * `InvalidStateTransition` - the lender's check-in is already in the future
+    pub fn repay_ttl_borrow(
+        env: Env,
+        borrower_vault_id: u64,
+        caller: Address,
+    ) -> Result<(), ContractError> {
+        caller.require_auth();
+        let borrower = Self::load_vault(&env, borrower_vault_id);
+        if caller != borrower.owner {
+            return Err(ContractError::NotOwner);
+        }
+        let key = DataKey::TtlBorrow(borrower_vault_id);
+        let mut record: TtlBorrowRecord = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(ContractError::TtlBorrowNotFound)?;
+        if record.repaid {
+            return Err(ContractError::TtlBorrowAlreadyRepaid);
+        }
+        let now = env.ledger().timestamp();
+        let mut lender = Self::load_vault(&env, record.lender_vault_id);
+        // A check-in in the future means stored state is inconsistent. Refuse to
+        // adjust it further, before anything is written.
+        if lender.last_check_in > now {
+            return Err(ContractError::InvalidStateTransition);
+        }
+        // Restore the borrowed time, capped so the lender's deadline stays within
+        // `now + max_ttl_seconds`, the bound that check-in enforces.
+        let max_ttl = Self::get_max_ttl_seconds(env.clone());
+        let latest_check_in = now
+            .saturating_add(max_ttl)
+            .saturating_sub(lender.check_in_interval);
+        let restored = lender
+            .last_check_in
+            .saturating_add(record.borrowed_seconds)
+            .min(latest_check_in);
+        // Never move the check-in backwards, even if it is already past the cap
+        // (for example after the maximum TTL was lowered).
+        lender.last_check_in = restored.max(lender.last_check_in);
+        Self::save_vault(&env, record.lender_vault_id, &lender);
+        record.repaid = true;
+        env.storage().persistent().set(&key, &record);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        env.events().publish(
+            (TTL_REPAY_TOPIC, borrower_vault_id),
+            (record.lender_vault_id, record.borrowed_seconds),
+        );
+        Ok(())
     }
 }

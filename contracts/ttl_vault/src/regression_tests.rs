@@ -128,7 +128,7 @@ fn passkey_biometric_bind_and_checkin() {
     assert!(found, "Biometric binding should be present on the passkey");
 
     // Verify events were emitted
-    let events = env.events().all();
+    let events = crate::test_event_support::events_all(&env);
     let mut saw_bind = false;
     let mut saw_bio_ci = false;
     for e in events.iter() {
@@ -221,7 +221,7 @@ fn regression_beneficiary_update_persists() {
     env.ledger().with_mut(|l| l.timestamp += 86_400);
     client.apply_beneficiary_update(&vault_id, &owner);
 
-    let vault = client.get_vault(&vault_id);
+    let vault = client.get_vault(&vault_id).unwrap();
     assert_eq!(
         vault.unwrap().beneficiary,
         new_beneficiary,

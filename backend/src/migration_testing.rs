@@ -175,13 +175,25 @@ impl MockDatabase {
         if parts.len() < 3 {
             return Err("Invalid INSERT syntax".to_string());
         }
-        let table_name = parts[2];
-        if !self.tables.contains_key(table_name) {
+        let raw_name = parts[2];
+        let table_name = Self::unquote_identifier(raw_name);
+        if !self.tables.contains_key(&table_name) {
             return Err(format!("Table '{}' does not exist", table_name));
         }
         // Simplified: just increment row count
-        self.tables.get_mut(table_name).unwrap().push(HashMap::new());
+        self.tables.get_mut(&table_name).unwrap().push(HashMap::new());
         Ok(1)
+    }
+
+    /// Strip surrounding double quotes from an identifier and unescape
+    /// embedded doubled quotes.
+    fn unquote_identifier(identifier: &str) -> String {
+        let trimmed = identifier.trim_end_matches(';');
+        if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+            trimmed[1..trimmed.len() - 1].replace("\"\"", "\"")
+        } else {
+            trimmed.to_string()
+        }
     }
 
     fn parse_delete(&mut self, sql: String) -> Result<u64, String> {
@@ -208,6 +220,22 @@ impl MockDatabase {
 
     pub fn row_count(&self, table_name: &str) -> usize {
         self.tables.get(table_name).map_or(0, |rows| rows.len())
+    }
+
+    /// Quote a SQL identifier by wrapping it in double quotes and escaping
+    /// any embedded double quotes.
+    pub fn quote_identifier(identifier: &str) -> String {
+        format!("\"{}\"", identifier.replace('"', "\"\""))
+    }
+
+    /// Insert an empty row into `table_name`, validating the name against the
+    /// known schema and quoting the identifier before interpolation.
+    pub fn insert_empty_row(&mut self, table_name: &str) -> Result<u64, String> {
+        if !self.tables.contains_key(table_name) {
+            return Err(format!("Table '{}' does not exist", table_name));
+        }
+        let quoted = Self::quote_identifier(table_name);
+        self.execute(&format!("INSERT INTO {} VALUES ()", quoted))
     }
 }
 
@@ -335,7 +363,7 @@ impl PerformanceBenchmark {
         let table_name = "test_table";
         tester.db.tables.insert(table_name.to_string(), Vec::new());
         for _ in 0..data_volume {
-            tester.db.execute(&format!("INSERT INTO {} VALUES ()", table_name)).ok();
+            tester.db.insert_empty_row(table_name).ok();
         }
 
         let rows_before = tester.db.row_count(table_name) as u64;
@@ -428,6 +456,34 @@ mod tests {
         let result = db.execute("INSERT INTO users VALUES ()");
         assert!(result.is_ok());
         assert_eq!(db.row_count("users"), 1);
+    }
+
+    #[test]
+    fn test_insert_empty_row_rejects_unknown_table() {
+        let mut db = MockDatabase::new();
+        db.execute("CREATE TABLE users (id INT)").unwrap();
+        let result = db.insert_empty_row("users; DROP TABLE users");
+        assert!(result.is_err());
+        assert!(db.table_exists("users"));
+        assert_eq!(db.row_count("users"), 0);
+    }
+
+    #[test]
+    fn test_insert_empty_row_quotes_identifier() {
+        let mut db = MockDatabase::new();
+        db.execute("CREATE TABLE users (id INT)").unwrap();
+        let result = db.insert_empty_row("users");
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(db.row_count("users"), 1);
+    }
+
+    #[test]
+    fn test_quote_identifier_escapes_embedded_quotes() {
+        assert_eq!(MockDatabase::quote_identifier("users"), "\"users\"");
+        assert_eq!(
+            MockDatabase::quote_identifier("we\"ird"),
+            "\"we\"\"ird\""
+        );
     }
 
     #[test]

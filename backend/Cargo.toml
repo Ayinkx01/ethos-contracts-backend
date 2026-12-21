@@ -55,7 +55,7 @@ async-graphql-axum = "7"
 base64 = "0.22"
 
 # JWT authentication for WebSocket connections
-jsonwebtoken = "9"
+jsonwebtoken = "12"
 
 # Distributed cache for multi-node consensus checks
 redis = "1.7"

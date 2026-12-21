@@ -155,7 +155,7 @@ fn test_pk_audit_event_emitted() {
 
     client.add_passkey(&vault_id, &owner, &passkey_hash);
 
-    let found = env.events().all().iter().any(|e| {
+    let found = crate::test_event_support::events_all(&env).iter().any(|e| {
         let topics: soroban_sdk::Vec<soroban_sdk::Val> = e.1.clone().into_val(&env);
         topics
             .get(0)

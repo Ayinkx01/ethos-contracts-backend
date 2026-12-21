@@ -712,9 +712,9 @@ env.mock_all_auths();
 let admin = Address::generate(&env);
 let oracle = Address::generate(&env);
 
-let contract_id = env.register_contract(None, ZkVerifierContract);
+// The admin is passed to the constructor at deploy time; there is no initialize call.
+let contract_id = env.register(ZkVerifierContract, (&admin,));
 let client = ZkVerifierContractClient::new(&env, &contract_id);
-client.initialize(&admin);
 client.register_oracle(&oracle);
 
 // 256-byte Groth16 proof (A || B || C) and one 32-byte public input (out = 35).

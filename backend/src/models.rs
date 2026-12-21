@@ -1,6 +1,95 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+// ── Shared string-length validation (#1132) ─────────────────────────────────
+
+/// Maximum length (in characters) applied to a request string field.
+pub const MAX_NAME_LEN: usize = 128;
+pub const MAX_OWNER_LEN: usize = 128;
+pub const MAX_TOKEN_LEN: usize = 512;
+pub const MAX_PLATFORM_LEN: usize = 32;
+pub const MAX_ID_LEN: usize = 128;
+pub const MAX_EMAIL_LEN: usize = 254;
+pub const MAX_PHONE_LEN: usize = 32;
+pub const MAX_OTP_LEN: usize = 16;
+pub const MAX_REASON_LEN: usize = 512;
+pub const MAX_DESCRIPTION_LEN: usize = 1024;
+pub const MAX_QUERY_LEN: usize = 256;
+pub const MAX_BASE64_LEN: usize = 1_048_576;
+pub const MAX_KEY_LEN: usize = 256;
+pub const MAX_IP_LEN: usize = 64;
+pub const MAX_URL_LEN: usize = 2048;
+pub const MAX_GENERIC_LEN: usize = 256;
+
+/// A single string-length violation: the offending field name and its limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldLengthError {
+    pub field: &'static str,
+    pub max_len: usize,
+}
+
+impl std::fmt::Display for FieldLengthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "field `{}` exceeds maximum length of {} characters",
+            self.field, self.max_len
+        )
+    }
+}
+
+/// Shared validator for request string fields.
+///
+/// Implementors declare the maximum length of each string field; the default
+/// `validate_lengths` collects the first violation (if any) so handlers can
+/// return a 422 response naming the offending field.
+pub trait ValidateStringLengths {
+    /// Returns the first field whose value exceeds its maximum length.
+    fn check_lengths(&self) -> Result<(), FieldLengthError>;
+
+    /// Convenience wrapper used by handlers.
+    fn validate_lengths(&self) -> Result<(), FieldLengthError> {
+        self.check_lengths()
+    }
+}
+
+/// Check a single string field against a maximum length.
+pub fn check_field_len(
+    field: &'static str,
+    value: &str,
+    max_len: usize,
+) -> Result<(), FieldLengthError> {
+    if value.chars().count() > max_len {
+        Err(FieldLengthError { field, max_len })
+    } else {
+        Ok(())
+    }
+}
+
+/// Check an optional string field against a maximum length.
+pub fn check_opt_field_len(
+    field: &'static str,
+    value: &Option<String>,
+    max_len: usize,
+) -> Result<(), FieldLengthError> {
+    match value {
+        Some(v) => check_field_len(field, v, max_len),
+        None => Ok(()),
+    }
+}
+
+/// Check every element of a string list against a maximum length.
+pub fn check_list_field_len(
+    field: &'static str,
+    values: &[String],
+    max_len: usize,
+) -> Result<(), FieldLengthError> {
+    for v in values {
+        check_field_len(field, v, max_len)?;
+    }
+    Ok(())
+}
+
 // ── WebSocket authentication ────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -219,6 +308,14 @@ pub struct RegisterTokenRequest {
     pub platform: String,
 }
 
+impl ValidateStringLengths for RegisterTokenRequest {
+    fn check_lengths(&self) -> Result<(), FieldLengthError> {
+        check_field_len("owner", &self.owner, MAX_OWNER_LEN)?;
+        check_field_len("token", &self.token, MAX_TOKEN_LEN)?;
+        check_field_len("platform", &self.platform, MAX_PLATFORM_LEN)
+    }
+}
+
 /// Request body for `PUT /notifications/preferences`.
 #[derive(Debug, Deserialize)]
 pub struct UpdatePreferencesRequest {
@@ -228,6 +325,12 @@ pub struct UpdatePreferencesRequest {
     pub vault_released_enabled: Option<bool>,
     pub warning_hours_before: Option<u64>,
     pub locale: Option<Locale>,
+}
+
+impl ValidateStringLengths for UpdatePreferencesRequest {
+    fn check_lengths(&self) -> Result<(), FieldLengthError> {
+        check_field_len("owner", &self.owner, MAX_OWNER_LEN)
+    }
 }
 
 // ── Existing models (unchanged) ──────────────────────────────────────────────
@@ -324,6 +427,13 @@ pub struct SearchQuery {
     pub created_before: Option<DateTime<Utc>>,
     pub page: Option<u32>,
     pub limit: Option<u32>,
+}
+
+impl ValidateStringLengths for SearchQuery {
+    fn check_lengths(&self) -> Result<(), FieldLengthError> {
+        check_opt_field_len("owner", &self.owner, MAX_OWNER_LEN)?;
+        check_opt_field_len("beneficiary", &self.beneficiary, MAX_OWNER_LEN)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -471,6 +581,14 @@ pub struct CreateVaultFromTemplate {
     pub beneficiary: String,
 }
 
+impl ValidateStringLengths for CreateVaultFromTemplate {
+    fn check_lengths(&self) -> Result<(), FieldLengthError> {
+        check_field_len("template_id", &self.template_id, MAX_ID_LEN)?;
+        check_field_len("owner", &self.owner, MAX_OWNER_LEN)?;
+        check_field_len("beneficiary", &self.beneficiary, MAX_OWNER_LEN)
+    }
+}
+
 // ── Task 1: Analytics ────────────────────────────────────────────────────────
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -549,6 +667,13 @@ pub struct RestoreRequest {
     pub encryption_key: String,
 }
 
+impl ValidateStringLengths for RestoreRequest {
+    fn check_lengths(&self) -> Result<(), FieldLengthError> {
+        check_field_len("backup_id", &self.backup_id, MAX_ID_LEN)?;
+        check_field_len("encryption_key", &self.encryption_key, MAX_KEY_LEN)
+    }
+}
+
 /// Request body for `POST /admin/validate-backup` (#81): validate the
 /// integrity of a base64-encoded backup payload.
 #[derive(Debug, Deserialize)]
@@ -556,6 +681,13 @@ pub struct RestoreRequest {
 pub struct BackupValidateRequest {
     pub backup_id: String,
     pub data_base64: String,
+}
+
+impl ValidateStringLengths for BackupValidateRequest {
+    fn check_lengths(&self) -> Result<(), FieldLengthError> {
+        check_field_len("backup_id", &self.backup_id, MAX_ID_LEN)?;
+        check_field_len("data_base64", &self.data_base64, MAX_BASE64_LEN)
+    }
 }
 
 // ── Task 3: Sharing & Collaboration ──────────────────────────────────────────
@@ -583,6 +715,12 @@ pub struct ShareRequest {
     pub permission: SharePermission,
 }
 
+impl ValidateStringLengths for ShareRequest {
+    fn check_lengths(&self) -> Result<(), FieldLengthError> {
+        check_field_len("shared_with", &self.shared_with, MAX_EMAIL_LEN)
+    }
+}
+
 // ── Share tokens (temporary access tokens for read-only sharing) ─────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -605,6 +743,12 @@ pub struct GenerateTokenRequest {
     pub expiry_seconds: Option<u64>,
 }
 
+impl ValidateStringLengths for GenerateTokenRequest {
+    fn check_lengths(&self) -> Result<(), FieldLengthError> {
+        check_field_len("shared_with", &self.shared_with, MAX_EMAIL_LEN)
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ShareTokenResponse {
     pub share: VaultShare,
@@ -615,6 +759,12 @@ pub struct ShareTokenResponse {
 #[derive(Debug, Deserialize)]
 pub struct RevokeTokenRequest {
     pub token: String,
+}
+
+impl ValidateStringLengths for RevokeTokenRequest {
+    fn check_lengths(&self) -> Result<(), FieldLengthError> {
+        check_field_len("token", &self.token, MAX_TOKEN_LEN)
+    }
 }
 
 // ── Task 4: Notification Preferences ─────────────────────────────────────────
@@ -677,6 +827,12 @@ pub struct SetSubscriptionRequest {
     pub frequency: SubscriptionFrequency,
 }
 
+impl ValidateStringLengths for SetSubscriptionRequest {
+    fn check_lengths(&self) -> Result<(), FieldLengthError> {
+        check_field_len("owner", &self.owner, MAX_OWNER_LEN)
+    }
+}
+
 // ── Idempotency Key support (#825) ──────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -722,6 +878,12 @@ pub struct SimulateReleaseQuery {
     /// For `missed_check_in_dates`: number of consecutive missed check-ins
     /// before the owner stops (defaults to 1).
     pub missed_count: Option<u32>,
+}
+
+impl ValidateStringLengths for SimulateReleaseQuery {
+    fn check_lengths(&self) -> Result<(), FieldLengthError> {
+        check_opt_field_len("scenarios", &self.scenarios, MAX_QUERY_LEN)
+    }
 }
 
 /// Projected outcome for a single scenario.
@@ -781,6 +943,15 @@ pub struct AuditLogQuery {
     pub before: Option<DateTime<Utc>>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
+}
+
+impl ValidateStringLengths for AuditLogQuery {
+    fn check_lengths(&self) -> Result<(), FieldLengthError> {
+        check_opt_field_len("user_id", &self.user_id, MAX_ID_LEN)?;
+        check_opt_field_len("action", &self.action, MAX_GENERIC_LEN)?;
+        check_opt_field_len("resource", &self.resource, MAX_GENERIC_LEN)?;
+        check_opt_field_len("result", &self.result, MAX_GENERIC_LEN)
+    }
 }
 
 // ── Cache layer models ───────────────────────────────────────────────────────
@@ -850,10 +1021,23 @@ pub struct Enable2FARequest {
     pub email: Option<String>,
 }
 
+impl ValidateStringLengths for Enable2FARequest {
+    fn check_lengths(&self) -> Result<(), FieldLengthError> {
+        check_opt_field_len("phone", &self.phone, MAX_PHONE_LEN)?;
+        check_opt_field_len("email", &self.email, MAX_EMAIL_LEN)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Verify2FARequest {
     pub otp: String,
+}
+
+impl ValidateStringLengths for Verify2FARequest {
+    fn check_lengths(&self) -> Result<(), FieldLengthError> {
+        check_field_len("otp", &self.otp, MAX_OTP_LEN)
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -894,6 +1078,13 @@ pub struct Tenant {
 pub struct CreateTenantRequest {
     pub name: String,
     pub owner: String,
+}
+
+impl ValidateStringLengths for CreateTenantRequest {
+    fn check_lengths(&self) -> Result<(), FieldLengthError> {
+        check_field_len("name", &self.name, MAX_NAME_LEN)?;
+        check_field_len("owner", &self.owner, MAX_OWNER_LEN)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -978,6 +1169,12 @@ pub struct FullTextSearchQuery {
     pub filters: Option<serde_json::Value>,
 }
 
+impl ValidateStringLengths for FullTextSearchQuery {
+    fn check_lengths(&self) -> Result<(), FieldLengthError> {
+        check_field_len("query", &self.query, MAX_QUERY_LEN)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchFacet {
     pub name: String,
@@ -1034,6 +1231,12 @@ pub struct UpsertRetentionPolicyRequest {
     pub description: Option<String>,
 }
 
+impl ValidateStringLengths for UpsertRetentionPolicyRequest {
+    fn check_lengths(&self) -> Result<(), FieldLengthError> {
+        check_opt_field_len("description", &self.description, MAX_DESCRIPTION_LEN)
+    }
+}
+
 /// A single entry in the deletion audit trail produced by the purge job.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RetentionDeletionLog {
@@ -1070,6 +1273,13 @@ pub struct CreateRetentionExceptionRequest {
     pub reason: String,
     /// Seconds until this exemption expires. None = permanent.
     pub expires_in_seconds: Option<u64>,
+}
+
+impl ValidateStringLengths for CreateRetentionExceptionRequest {
+    fn check_lengths(&self) -> Result<(), FieldLengthError> {
+        check_field_len("record_id", &self.record_id, MAX_ID_LEN)?;
+        check_field_len("reason", &self.reason, MAX_REASON_LEN)
+    }
 }
 
 /// Response returned after running a manual purge.
@@ -1169,6 +1379,15 @@ pub struct UpsertSecretRotationPolicyRequest {
     pub notify_channels: Option<Vec<String>>,
 }
 
+impl ValidateStringLengths for UpsertSecretRotationPolicyRequest {
+    fn check_lengths(&self) -> Result<(), FieldLengthError> {
+        if let Some(channels) = &self.notify_channels {
+            check_list_field_len("notify_channels", channels, MAX_GENERIC_LEN)?;
+        }
+        Ok(())
+    }
+}
+
 /// A log entry recording that a secret was rotated.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SecretRotationLog {
@@ -1223,6 +1442,14 @@ pub struct CaptchaVerifyRequest {
     pub user_token: String,
 }
 
+impl ValidateStringLengths for CaptchaVerifyRequest {
+    fn check_lengths(&self) -> Result<(), FieldLengthError> {
+        check_field_len("challenge_id", &self.challenge_id, MAX_ID_LEN)?;
+        check_field_len("captcha_token", &self.captcha_token, MAX_TOKEN_LEN)?;
+        check_field_len("user_token", &self.user_token, MAX_TOKEN_LEN)
+    }
+}
+
 /// Response body for `POST /captcha/verify`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CaptchaVerifyResponse {
@@ -1254,6 +1481,13 @@ pub struct AddTrustedUserRequest {
     pub ip: String,
     /// Seconds from now until the trust entry expires (default: 86 400 = 1 day).
     pub trust_duration_secs: Option<u64>,
+}
+
+impl ValidateStringLengths for AddTrustedUserRequest {
+    fn check_lengths(&self) -> Result<(), FieldLengthError> {
+        check_field_len("user_id", &self.user_id, MAX_ID_LEN)?;
+        check_field_len("ip", &self.ip, MAX_IP_LEN)
+    }
 }
 
 // ── IP Reputation models (#96, #393) ──────────────────────────────────────────
@@ -1316,6 +1550,13 @@ pub struct IpBlockRequest {
     pub expires_in_hours: Option<u32>,
 }
 
+impl ValidateStringLengths for IpBlockRequest {
+    fn check_lengths(&self) -> Result<(), FieldLengthError> {
+        check_field_len("ip_pattern", &self.ip_pattern, MAX_IP_LEN)?;
+        check_field_len("reason", &self.reason, MAX_REASON_LEN)
+    }
+}
+
 /// Global configuration for the IP reputation subsystem.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpReputationConfig {
@@ -1364,6 +1605,12 @@ pub struct IpReputationCheckRequest {
     /// Optional explicit IP to check. Falls back to `X-Forwarded-For` /
     /// `X-Real-IP` headers when absent.
     pub ip: Option<String>,
+}
+
+impl ValidateStringLengths for IpReputationCheckRequest {
+    fn check_lengths(&self) -> Result<(), FieldLengthError> {
+        check_opt_field_len("ip", &self.ip, MAX_IP_LEN)
+    }
 }
 
 // ── Compliance Audit Report models (#99) ─────────────────────────────────────

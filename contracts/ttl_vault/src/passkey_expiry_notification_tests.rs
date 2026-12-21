@@ -40,7 +40,7 @@ fn setup() -> (
 /// Returns the `seconds_remaining` payload of the last `pk_expwrn` event for
 /// `passkey_hash`, if one was emitted.
 fn passkey_expiry_warning_seconds(env: &Env, passkey_hash: &BytesN<32>) -> Option<u64> {
-    let events = env.events().all();
+    let events = crate::test_event_support::events_all(&env);
     for e in events.iter() {
         let topics: soroban_sdk::Vec<Val> = e.1.clone().into_val(env);
         if let Some(Ok(sym)) = topics.get(0).map(|t| t.try_into_val(env)) {
