@@ -104,14 +104,14 @@ fn test_donation_goes_to_charity_not_vault() {
     let token_client = token::Client::new(&f.env, &f.token);
     client.set_donation_account(&f.vault_id, &f.owner, &f.recipient, &true);
 
-    let vault_before = client.get_vault(&f.vault_id).balance;
+    let vault_before = client.get_vault(&f.vault_id).unwrap().balance;
     let donor_before = token_client.balance(&f.donor);
 
     client.donate(&f.vault_id, &f.donor, &250_000);
 
     assert_eq!(token_client.balance(&f.recipient), 250_000);
     assert_eq!(token_client.balance(&f.donor), donor_before - 250_000);
-    assert_eq!(client.get_vault(&f.vault_id).balance, vault_before);
+    assert_eq!(client.get_vault(&f.vault_id).unwrap().balance, vault_before);
 }
 
 #[test]

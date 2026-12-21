@@ -3,6 +3,8 @@ mod tests {
     use std::sync::Arc;
 
     use crate::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitState};
+    #[allow(unused_imports)]
+    use crate::clock::{Clock, ManualClock};
 
     #[test]
     fn test_circuit_breaker_initial_state() {

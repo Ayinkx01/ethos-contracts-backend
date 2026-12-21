@@ -26,13 +26,27 @@
 //!   the reserve covers all pending claims, each is paid in full. Rounding
 //!   down keeps the total paid within the reserve.
 //! * A new coverage may replace an old one only after the old one has expired
-//!   and no claim on it is pending.
+//!   and no claim on it is pending. Its unpaid remainder is settled first: it is
+//!   released from liability and reported with an `ins_exp` event. `settle_expired`
+//!   does the same on its own.
+//! * `Liability` is the sum of `remaining` over all coverages. Free reserve
+//!   (`Reserve - Liability`) is the only capital that may leave the pool
+//!   outside of claim payouts.
+//! * Funders are tracked per address (`FunderBalance`): each funder may
+//!   withdraw up to their own recorded contribution, and never more than the
+//!   free reserve.
+//! * Admin withdrawals are timelocked: the admin proposes a withdrawal, waits
+//!   `RESERVE_WITHDRAWAL_DELAY_SECS`, then executes it. The admin may cancel a
+//!   proposal in the meantime. The amount is checked against free reserve both
+//!   when proposed and when executed.
 //! * Each claim has a decision deadline of `CLAIM_DECISION_WINDOW_SECS` from
 //!   filing. After it passes the admin can no longer approve or reject the
 //!   claim, and must close it with `close_expired_claim`, which releases the
 //!   pending amount so the vault can be insured again.
 
 #![no_std]
+// Audit (#1145): no `#[allow(...)]`/`#![allow(...)]` suppressions remain in this
+// crate; the previous ones were removed after confirming they no longer fire.
 
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short, token,
@@ -48,6 +62,8 @@ const SECONDS_PER_YEAR: i128 = 365 * 86_400;
 const BPS_DENOMINATOR: i128 = 10_000;
 /// Annual premium rates above 100% are rejected.
 pub const MAX_PREMIUM_RATE_BPS: u32 = 10_000;
+/// Seconds an admin reserve withdrawal must wait between proposal and execution.
+pub const RESERVE_WITHDRAWAL_DELAY_SECS: u64 = 2 * 86_400;
 /// How long the admin has to decide a claim after it is filed (30 days).
 pub const CLAIM_DECISION_WINDOW_SECS: u64 = 30 * 86_400;
 /// Longest coverage term that can be bought, in seconds (2 years). Premium
@@ -67,10 +83,25 @@ enum DataKey {
     Token,
     PremiumRateBps,
     Reserve,
+    /// Sum of `remaining` across all coverages.
+    Liability,
+    /// Total capital contributed by a funder through `fund_reserve`.
+    FunderBalance(Address),
+    PendingWithdrawal,
     NextClaimId,
     Coverage(u64),
     Claim(u64),
     TotalPending,
+}
+
+/// An admin reserve withdrawal waiting for its timelock to expire.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingWithdrawal {
+    pub to: Address,
+    pub amount: i128,
+    /// Earliest ledger timestamp at which the withdrawal may be executed.
+    pub ready_at: u64,
 }
 
 /// Coverage held for one vault.
@@ -138,6 +169,13 @@ pub enum InsuranceError {
     DecisionWindowOpen = 15,
     MissingEvidence = 16,
     EvidenceTooLong = 17,
+    InsufficientFreeReserve = 18,
+    InsufficientFunderBalance = 19,
+    NoPendingWithdrawal = 20,
+    PendingWithdrawalExists = 21,
+    TimelockActive = 22,
+    CoverageActive = 23,
+    ClaimPending = 24,
 }
 
 #[contract]
@@ -145,6 +183,12 @@ pub struct InsurancePool;
 
 #[contractimpl]
 impl InsurancePool {
+    /// Semantic version of this contract build, taken from the crate version.
+    /// Lets the backend and operators check which build is deployed.
+    pub fn version(env: Env) -> soroban_sdk::String {
+        soroban_sdk::String::from_str(&env, env!("CARGO_PKG_VERSION"))
+    }
+
     /// Constructor, run atomically as part of deployment
     /// (`stellar contract deploy ... -- --admin <ADDRESS> --token <ADDRESS>
     /// --premium_rate_bps <BPS>`). The admin is therefore fixed in the same
@@ -188,7 +232,130 @@ impl InsurancePool {
         }
         Self::pull_tokens(&env, &funder, amount);
         Self::add_reserve(&env, amount);
+        let balance = Self::funder_balance(&env, &funder)
+            .checked_add(amount)
+            .ok_or(InsuranceError::InvalidAmount)?;
+        env.storage()
+            .persistent()
+            .set(&DataKey::FunderBalance(funder), &balance);
         Ok(())
+    }
+
+    /// Capital a funder has contributed and not yet withdrawn.
+    pub fn get_funder_balance(env: Env, funder: Address) -> i128 {
+        Self::funder_balance(&env, &funder)
+    }
+
+    /// Returns `amount` of a funder's contribution to them. Limited to their
+    /// recorded balance and to the free reserve, so coverage that is in force
+    /// is never left unbacked.
+    pub fn withdraw_funder(env: Env, funder: Address, amount: i128) -> Result<(), InsuranceError> {
+        funder.require_auth();
+        if amount <= 0 {
+            return Err(InsuranceError::InvalidAmount);
+        }
+        let balance = Self::funder_balance(&env, &funder);
+        if amount > balance {
+            return Err(InsuranceError::InsufficientFunderBalance);
+        }
+        if amount > Self::free_reserve(&env) {
+            return Err(InsuranceError::InsufficientFreeReserve);
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::FunderBalance(funder.clone()), &(balance - amount));
+        Self::sub_reserve(&env, amount);
+        Self::push_tokens(&env, &funder, amount);
+        env.events()
+            .publish((symbol_short!("ins_fwd"), funder), amount);
+        Ok(())
+    }
+
+    /// Admin only. Proposes moving `amount` of free reserve to `to` once the
+    /// timelock has passed. Only one proposal may be open at a time.
+    pub fn propose_reserve_withdrawal(
+        env: Env,
+        admin: Address,
+        to: Address,
+        amount: i128,
+    ) -> Result<u64, InsuranceError> {
+        Self::require_admin(&env, &admin)?;
+        if amount <= 0 {
+            return Err(InsuranceError::InvalidAmount);
+        }
+        if env.storage().instance().has(&DataKey::PendingWithdrawal) {
+            return Err(InsuranceError::PendingWithdrawalExists);
+        }
+        if amount > Self::free_reserve(&env) {
+            return Err(InsuranceError::InsufficientFreeReserve);
+        }
+        let ready_at = env
+            .ledger()
+            .timestamp()
+            .saturating_add(RESERVE_WITHDRAWAL_DELAY_SECS);
+        let pending = PendingWithdrawal {
+            to: to.clone(),
+            amount,
+            ready_at,
+        };
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingWithdrawal, &pending);
+        env.events()
+            .publish((symbol_short!("ins_wpr"), to), (amount, ready_at));
+        Ok(ready_at)
+    }
+
+    /// Admin only. Cancels the open reserve withdrawal proposal.
+    pub fn cancel_reserve_withdrawal(env: Env, admin: Address) -> Result<(), InsuranceError> {
+        Self::require_admin(&env, &admin)?;
+        if !env.storage().instance().has(&DataKey::PendingWithdrawal) {
+            return Err(InsuranceError::NoPendingWithdrawal);
+        }
+        env.storage().instance().remove(&DataKey::PendingWithdrawal);
+        env.events().publish((symbol_short!("ins_wcn"),), ());
+        Ok(())
+    }
+
+    /// Admin only. Executes the open reserve withdrawal after its timelock.
+    /// The amount is checked against free reserve again, because new coverage
+    /// may have been bought since the proposal was made.
+    /// Returns the amount transferred.
+    pub fn execute_reserve_withdrawal(env: Env, admin: Address) -> Result<i128, InsuranceError> {
+        Self::require_admin(&env, &admin)?;
+        let pending: PendingWithdrawal = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingWithdrawal)
+            .ok_or(InsuranceError::NoPendingWithdrawal)?;
+        if env.ledger().timestamp() < pending.ready_at {
+            return Err(InsuranceError::TimelockActive);
+        }
+        if pending.amount > Self::free_reserve(&env) {
+            return Err(InsuranceError::InsufficientFreeReserve);
+        }
+        env.storage().instance().remove(&DataKey::PendingWithdrawal);
+        Self::sub_reserve(&env, pending.amount);
+        Self::push_tokens(&env, &pending.to, pending.amount);
+        env.events()
+            .publish((symbol_short!("ins_wex"), pending.to), pending.amount);
+        Ok(pending.amount)
+    }
+
+    /// The open reserve withdrawal proposal, if any.
+    pub fn get_pending_withdrawal(env: Env) -> Option<PendingWithdrawal> {
+        env.storage().instance().get(&DataKey::PendingWithdrawal)
+    }
+
+    /// Sum of `remaining` across all coverages still owed by the pool.
+    pub fn get_liability(env: Env) -> i128 {
+        Self::liability(&env)
+    }
+
+    /// Reserve not committed to outstanding coverage. This is what may be
+    /// withdrawn.
+    pub fn get_free_reserve(env: Env) -> i128 {
+        Self::free_reserve(&env)
     }
 
     /// Premium for `coverage_amount` over `duration_secs` at the current rate.
@@ -226,10 +393,13 @@ impl InsurancePool {
             return Err(InsuranceError::InvalidDuration);
         }
         let now = env.ledger().timestamp();
-        if let Some(existing) = Self::read_coverage(&env, vault_id) {
+        if let Some(mut existing) = Self::read_coverage(&env, vault_id) {
             if existing.expires_at > now || existing.pending > 0 {
                 return Err(InsuranceError::CoverageExists);
             }
+            // The old coverage is about to be replaced. Settle its unpaid
+            // remainder first so it is released and reported, not dropped.
+            Self::settle_remainder(&env, vault_id, &mut existing);
         }
 
         let premium = Self::premium_for(&env, coverage_amount, duration_secs)?;
@@ -237,6 +407,7 @@ impl InsurancePool {
             Self::pull_tokens(&env, &owner, premium);
             Self::add_reserve(&env, premium);
         }
+        Self::add_liability(&env, coverage_amount);
 
         let coverage = Coverage {
             vault_id,
@@ -291,6 +462,7 @@ impl InsurancePool {
         }
         let requested = loss_amount.min(available);
 
+        // Pending amounts stay inside `remaining`, so liability does not change here.
         coverage.pending += requested;
         Self::write_coverage(&env, vault_id, &coverage);
         Self::add_total_pending(&env, requested);
@@ -359,6 +531,7 @@ impl InsurancePool {
             Self::sub_reserve(&env, payout);
         }
         coverage.remaining -= payout;
+        Self::sub_liability(&env, payout);
         claim.paid = payout;
         claim.status = if payout == claim.requested {
             ClaimStatus::Paid
@@ -371,6 +544,22 @@ impl InsurancePool {
         env.events()
             .publish((symbol_short!("ins_pay"), claim_id), payout);
         Ok(payout)
+    }
+
+    /// Releases the unpaid remainder of an expired coverage that has no pending
+    /// claim. Anyone may call it. Emits `ins_exp` with the released amount and
+    /// returns that amount, which is 0 if there was nothing left to release.
+    /// Expired coverage is also settled automatically when it is replaced.
+    pub fn settle_expired(env: Env, vault_id: u64) -> Result<i128, InsuranceError> {
+        let mut coverage =
+            Self::read_coverage(&env, vault_id).ok_or(InsuranceError::CoverageNotFound)?;
+        if env.ledger().timestamp() < coverage.expires_at {
+            return Err(InsuranceError::CoverageActive);
+        }
+        if coverage.pending > 0 {
+            return Err(InsuranceError::ClaimPending);
+        }
+        Ok(Self::settle_remainder(&env, vault_id, &mut coverage))
     }
 
     /// Admin only. Closes a pending claim whose decision deadline has passed.
@@ -530,6 +719,52 @@ impl InsurancePool {
         env.storage()
             .instance()
             .set(&DataKey::Reserve, &(Self::reserve(env) - amount));
+    }
+
+    fn liability(env: &Env) -> i128 {
+        env.storage()
+            .instance()
+            .get(&DataKey::Liability)
+            .unwrap_or(0)
+    }
+
+    fn add_liability(env: &Env, amount: i128) {
+        let next = Self::liability(env)
+            .checked_add(amount)
+            .unwrap_or_else(|| panic_with_error!(env, InsuranceError::InvalidAmount));
+        env.storage().instance().set(&DataKey::Liability, &next);
+    }
+
+    fn sub_liability(env: &Env, amount: i128) {
+        env.storage()
+            .instance()
+            .set(&DataKey::Liability, &(Self::liability(env) - amount));
+    }
+
+    /// Writes off the unpaid remainder of `coverage` and removes it from
+    /// liability. The caller must already know the coverage has expired and has
+    /// no pending claim. Returns the amount released.
+    fn settle_remainder(env: &Env, vault_id: u64, coverage: &mut Coverage) -> i128 {
+        let released = coverage.remaining;
+        if released > 0 {
+            Self::sub_liability(env, released);
+            coverage.remaining = 0;
+            Self::write_coverage(env, vault_id, coverage);
+            env.events()
+                .publish((symbol_short!("ins_exp"), vault_id), released);
+        }
+        released
+    }
+
+    fn free_reserve(env: &Env) -> i128 {
+        Self::reserve(env) - Self::liability(env)
+    }
+
+    fn funder_balance(env: &Env, funder: &Address) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::FunderBalance(funder.clone()))
+            .unwrap_or(0)
     }
 
     fn next_claim_id(env: &Env) -> u64 {

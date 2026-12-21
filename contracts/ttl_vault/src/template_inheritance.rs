@@ -221,8 +221,8 @@ pub fn create_inherited_template(
     parent_id: u64,
     overrides: Bytes,
 ) -> Result<u64, TemplateInheritanceError> {
-    let parent_template = get_template(env, parent_id)?
-        .ok_or(TemplateInheritanceError::TemplateNotFound)?;
+    let parent_template =
+        get_template(env, parent_id)?.ok_or(TemplateInheritanceError::TemplateNotFound)?;
 
     // Use parent's name as base, mark as inherited
     let name = parent_template.name.clone();
@@ -433,10 +433,7 @@ pub fn invalidate_template_cache(env: &Env, template_id: u64) {
 }
 
 /// Get inheritance depth for a template.
-pub fn get_inheritance_depth(
-    env: &Env,
-    template_id: u64,
-) -> Result<u32, TemplateInheritanceError> {
+pub fn get_inheritance_depth(env: &Env, template_id: u64) -> Result<u32, TemplateInheritanceError> {
     let mut depth = 0u32;
     let mut current = template_id;
     let mut seen: Vec<u64> = Vec::new(env);
@@ -508,8 +505,9 @@ mod tests {
                 create_template(&env, name.clone(), data.clone(), 0, overrides.clone()).unwrap();
 
             // Create child template inheriting from root
-            let child_id = create_template(&env, name.clone(), data.clone(), root_id, overrides.clone())
-                .unwrap();
+            let child_id =
+                create_template(&env, name.clone(), data.clone(), root_id, overrides.clone())
+                    .unwrap();
             assert_eq!(child_id, 1);
 
             let retrieved = get_template(&env, child_id).unwrap();
@@ -531,7 +529,8 @@ mod tests {
 
             // Create a chain: 0 -> 1 -> 2 -> 3
             // Note: template 0 is created first but can't be a parent (0 is sentinel for no parent)
-            let id0 = create_template(&env, name.clone(), data.clone(), 0, overrides.clone()).unwrap();
+            let id0 =
+                create_template(&env, name.clone(), data.clone(), 0, overrides.clone()).unwrap();
             assert_eq!(id0, 0);
 
             // Now create a second root template (id1) to use as parent
@@ -550,7 +549,8 @@ mod tests {
             .unwrap();
             assert_eq!(id2, 2);
 
-            let id3 = create_template(&env, name.clone(), data.clone(), id2, overrides.clone()).unwrap();
+            let id3 =
+                create_template(&env, name.clone(), data.clone(), id2, overrides.clone()).unwrap();
             assert_eq!(id3, 3);
 
             // Verify depths
@@ -576,8 +576,10 @@ mod tests {
             let overrides = Bytes::new(&env);
 
             // Create: 0 -> 1
-            let id0 = create_template(&env, name.clone(), data.clone(), 0, overrides.clone()).unwrap();
-            let id1 = create_template(&env, name.clone(), data.clone(), id0, overrides.clone()).unwrap();
+            let id0 =
+                create_template(&env, name.clone(), data.clone(), 0, overrides.clone()).unwrap();
+            let id1 =
+                create_template(&env, name.clone(), data.clone(), id0, overrides.clone()).unwrap();
 
             // Try to create: 0 -> 1 -> 0 (cycle)
             let result = check_inheritance_cycle(&env, id1, id0).unwrap();
@@ -596,9 +598,12 @@ mod tests {
             let overrides = Bytes::new(&env);
 
             // Create: 0 -> 1 -> 2
-            let id0 = create_template(&env, name.clone(), data.clone(), 0, overrides.clone()).unwrap();
-            let id1 = create_template(&env, name.clone(), data.clone(), id0, overrides.clone()).unwrap();
-            let id2 = create_template(&env, name.clone(), data.clone(), id1, overrides.clone()).unwrap();
+            let id0 =
+                create_template(&env, name.clone(), data.clone(), 0, overrides.clone()).unwrap();
+            let id1 =
+                create_template(&env, name.clone(), data.clone(), id0, overrides.clone()).unwrap();
+            let id2 =
+                create_template(&env, name.clone(), data.clone(), id1, overrides.clone()).unwrap();
 
             // Try to create: 2 -> 0 (would make 0 -> 1 -> 2 -> 0)
             let result = check_inheritance_cycle(&env, id2, id0).unwrap();
@@ -617,7 +622,8 @@ mod tests {
 
             // Build a chain up to MAX_INHERITANCE_DEPTH
             // Note: template 0 can't be a parent (0 is sentinel), so create dummy first
-            let _dummy = create_template(&env, name.clone(), data.clone(), 0, overrides.clone()).unwrap();
+            let _dummy =
+                create_template(&env, name.clone(), data.clone(), 0, overrides.clone()).unwrap();
 
             // Now create the actual root
             let root_id =
@@ -679,9 +685,12 @@ mod tests {
 
             // Create chain: dummy (0) -> root (1) -> child (2)
             // Note: template 0 cannot be a parent (0 is sentinel for no parent)
-            let _dummy = create_template(&env, name.clone(), data.clone(), 0, overrides.clone()).unwrap();
-            let root = create_template(&env, name.clone(), data.clone(), 0, overrides.clone()).unwrap();
-            let id2 = create_template(&env, name.clone(), data.clone(), root, overrides.clone()).unwrap();
+            let _dummy =
+                create_template(&env, name.clone(), data.clone(), 0, overrides.clone()).unwrap();
+            let root =
+                create_template(&env, name.clone(), data.clone(), 0, overrides.clone()).unwrap();
+            let id2 =
+                create_template(&env, name.clone(), data.clone(), root, overrides.clone()).unwrap();
 
             // Resolve the leaf
             let resolved = resolve_template(&env, id2).unwrap();
@@ -723,8 +732,10 @@ mod tests {
             let overrides = Bytes::new(&env);
 
             // Create: 0 -> 1
-            let id0 = create_template(&env, name.clone(), data.clone(), 0, overrides.clone()).unwrap();
-            let id1 = create_template(&env, name.clone(), data.clone(), id0, overrides.clone()).unwrap();
+            let id0 =
+                create_template(&env, name.clone(), data.clone(), 0, overrides.clone()).unwrap();
+            let id1 =
+                create_template(&env, name.clone(), data.clone(), id0, overrides.clone()).unwrap();
 
             // Check if creating 1 -> 999 would cycle (should not)
             let result = check_inheritance_cycle(&env, id1, 999).unwrap();
@@ -742,23 +753,29 @@ mod tests {
             let overrides = Bytes::new(&env);
 
             // Create a dummy template 0 (can't be used as parent since 0 is sentinel)
-            let _dummy = create_template(&env, name.clone(), data.clone(), 0, overrides.clone()).unwrap();
+            let _dummy =
+                create_template(&env, name.clone(), data.clone(), 0, overrides.clone()).unwrap();
 
             // Now create the actual root that can be used as a parent
-            let root = create_template(&env, name.clone(), data.clone(), 0, overrides.clone()).unwrap();
+            let root =
+                create_template(&env, name.clone(), data.clone(), 0, overrides.clone()).unwrap();
             assert_eq!(get_inheritance_depth(&env, root).unwrap(), 0);
 
             // Build inheritance chain from the root
-            let id1 = create_template(&env, name.clone(), data.clone(), root, overrides.clone()).unwrap();
+            let id1 =
+                create_template(&env, name.clone(), data.clone(), root, overrides.clone()).unwrap();
             assert_eq!(get_inheritance_depth(&env, id1).unwrap(), 1);
 
-            let id2 = create_template(&env, name.clone(), data.clone(), id1, overrides.clone()).unwrap();
+            let id2 =
+                create_template(&env, name.clone(), data.clone(), id1, overrides.clone()).unwrap();
             assert_eq!(get_inheritance_depth(&env, id2).unwrap(), 2);
 
-            let id3 = create_template(&env, name.clone(), data.clone(), id2, overrides.clone()).unwrap();
+            let id3 =
+                create_template(&env, name.clone(), data.clone(), id2, overrides.clone()).unwrap();
             assert_eq!(get_inheritance_depth(&env, id3).unwrap(), 3);
 
-            let id4 = create_template(&env, name.clone(), data.clone(), id3, overrides.clone()).unwrap();
+            let id4 =
+                create_template(&env, name.clone(), data.clone(), id3, overrides.clone()).unwrap();
             assert_eq!(get_inheritance_depth(&env, id4).unwrap(), 4);
         });
     }
@@ -799,8 +816,10 @@ mod tests {
             let data = Bytes::new(&env);
             let overrides = Bytes::new(&env);
 
-            let id0 = create_template(&env, name.clone(), data.clone(), 0, overrides.clone()).unwrap();
-            let id1 = create_template(&env, name.clone(), data.clone(), id0, overrides.clone()).unwrap();
+            let id0 =
+                create_template(&env, name.clone(), data.clone(), 0, overrides.clone()).unwrap();
+            let id1 =
+                create_template(&env, name.clone(), data.clone(), id0, overrides.clone()).unwrap();
 
             // Corrupt the graph so the next child would close a cycle.
             env.storage()
@@ -808,7 +827,10 @@ mod tests {
                 .set(&TemplateKey::TemplateParent(id0), &id1);
 
             let result = create_template(&env, name, data, id1, overrides);
-            assert_eq!(result, Err(TemplateInheritanceError::InheritanceCycleDetected));
+            assert_eq!(
+                result,
+                Err(TemplateInheritanceError::InheritanceCycleDetected)
+            );
         });
     }
 
@@ -825,8 +847,10 @@ mod tests {
             // templates get non-zero ids; a cycle through id 0 could never be
             // detected because 0 means "no parent".
             create_template(&env, name.clone(), data.clone(), 0, overrides.clone());
-            let a = create_template(&env, name.clone(), data.clone(), 0, overrides.clone());
-            let b = create_template(&env, name.clone(), data.clone(), 0, overrides.clone());
+            let a =
+                create_template(&env, name.clone(), data.clone(), 0, overrides.clone()).unwrap();
+            let b =
+                create_template(&env, name.clone(), data.clone(), 0, overrides.clone()).unwrap();
 
             // Corrupt the graph directly: a -> b -> a
             env.storage()
@@ -856,8 +880,10 @@ mod tests {
             // templates get non-zero ids; a cycle through id 0 could never be
             // detected because 0 means "no parent".
             create_template(&env, name.clone(), data.clone(), 0, overrides.clone());
-            let a = create_template(&env, name.clone(), data.clone(), 0, overrides.clone());
-            let b = create_template(&env, name.clone(), data.clone(), 0, overrides.clone());
+            let a =
+                create_template(&env, name.clone(), data.clone(), 0, overrides.clone()).unwrap();
+            let b =
+                create_template(&env, name.clone(), data.clone(), 0, overrides.clone()).unwrap();
 
             // Corrupt the graph directly: a -> b -> a
             env.storage()
@@ -869,8 +895,8 @@ mod tests {
 
             // The depth walk must stop at the cycle instead of hitting
             // MAX_INHERITANCE_DEPTH.
-            assert!(get_inheritance_depth(&env, a) < MAX_INHERITANCE_DEPTH);
-            assert!(get_inheritance_depth(&env, b) < MAX_INHERITANCE_DEPTH);
+            assert!(get_inheritance_depth(&env, a).unwrap() < MAX_INHERITANCE_DEPTH);
+            assert!(get_inheritance_depth(&env, b).unwrap() < MAX_INHERITANCE_DEPTH);
         });
     }
 
@@ -887,8 +913,10 @@ mod tests {
             // templates get non-zero ids; id 0 means "no parent", so a cycle
             // through it would be indistinguishable from reaching the root.
             create_template(&env, name.clone(), data.clone(), 0, overrides.clone());
-            let a = create_template(&env, name.clone(), data.clone(), 0, overrides.clone());
-            let b = create_template(&env, name.clone(), data.clone(), 0, overrides.clone());
+            let a =
+                create_template(&env, name.clone(), data.clone(), 0, overrides.clone()).unwrap();
+            let b =
+                create_template(&env, name.clone(), data.clone(), 0, overrides.clone()).unwrap();
 
             // Corrupt the graph directly: a -> b -> a
             env.storage()
@@ -900,7 +928,7 @@ mod tests {
 
             // The walk from `b` revisits `b` and must be flagged as a cycle
             // immediately, not after looping until the depth cap.
-            let result = check_inheritance_cycle(&env, b, 999);
+            let result = check_inheritance_cycle(&env, b, 999).unwrap();
             assert!(result.has_cycle);
             assert!(result.cycle_path.len() < MAX_INHERITANCE_DEPTH);
         });

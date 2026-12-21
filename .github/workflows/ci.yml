@@ -32,7 +32,8 @@ env:
 jobs:
   ci:
     name: Test & Lint
-    runs-on: ubuntu-latest
+    # Pinned: ubuntu-latest (26.04) no longer ships libxmlsec1-openssl.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -61,6 +62,14 @@ jobs:
       # matching `mod` declaration (the crate stops compiling otherwise).
       - name: Check module declarations
         run: scripts/check_module_declarations.sh
+
+      # Issue #1075: fail on DataKey variants that no code references.
+      - name: Check DataKey variants are referenced
+        run: scripts/check_datakey_unused.sh
+
+      # Issue #1076: write paths must live outside views.rs (read-only accessors).
+      - name: Check views.rs is read-only
+        run: scripts/check_views_read_only.sh
 
       - name: Build crate
         run: cargo build --package ttl-vault --lib

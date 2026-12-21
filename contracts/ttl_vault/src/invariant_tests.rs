@@ -79,7 +79,7 @@ fn invariant_balance_equals_deposits_minus_withdrawals() {
         client.withdraw(&vault_id, &owner, &w);
     }
 
-    let balance = client.get_vault_balance(&vault_id);
+    let balance = client.get_vault_balance(&vault_id).unwrap();
     assert_eq!(
         balance,
         total_deposits - total_withdrawals,
@@ -99,13 +99,13 @@ fn invariant_balance_never_negative() {
         .try_withdraw(&vault_id, &owner, &100_000i128)
         .unwrap_err()
         .unwrap();
-    assert_ne!(
+    assert_eq!(
         err,
-        ContractError::NotFound,
+        ContractError::InsufficientBalance,
         "Expected insufficient-funds error"
     );
     assert_eq!(
-        client.get_vault_balance(&vault_id),
+        client.get_vault_balance(&vault_id).unwrap(),
         50_000,
         "Balance must be unchanged after rejected withdrawal"
     );
@@ -142,7 +142,7 @@ fn invariant_bps_sum_equals_10000() {
     ];
     client.set_beneficiaries(&vault_id, &owner, &entries);
 
-    let stored = client.get_vault(&vault_id).beneficiaries;
+    let stored = client.get_vault(&vault_id).unwrap().beneficiaries;
     let sum: u32 = stored.iter().map(|e| e.bps).sum();
     assert_eq!(sum, 10_000, "BPS invariant violated: sum != 10_000");
 }
@@ -211,12 +211,12 @@ fn invariant_release_once() {
     client.deposit(&vault_id, &owner, &100_000i128);
 
     env.ledger().with_mut(|l| l.timestamp = interval + 1);
-    assert!(client.is_expired(&vault_id));
+    assert!(client.is_expired(&vault_id).unwrap());
 
     // First release succeeds.
     client.trigger_release(&vault_id);
     assert_eq!(
-        client.get_vault(&vault_id).balance,
+        client.get_vault(&vault_id).unwrap().balance,
         0,
         "Balance must be zero after release"
     );
@@ -339,7 +339,7 @@ proptest! {
         }
 
         prop_assert_eq!(
-            client.get_vault_balance(&vault_id),
+            client.get_vault_balance(&vault_id).unwrap(),
             expected_balance,
             "Balance invariant violated under random ops"
         );
@@ -375,7 +375,7 @@ proptest! {
         ];
         client.set_beneficiaries(&vault_id, &owner, &entries);
 
-        let stored = client.get_vault(&vault_id).beneficiaries;
+        let stored = client.get_vault(&vault_id).unwrap().beneficiaries;
         let sum: u32 = stored.iter().map(|e| e.bps).sum();
         prop_assert_eq!(sum, 10_000, "BPS invariant violated for split ({}/{})", a_bps, b_bps);
     }

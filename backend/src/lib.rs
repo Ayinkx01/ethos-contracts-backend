@@ -1,3 +1,11 @@
+// Money and time modules must not silently truncate or wrap numeric casts.
+// See issue #1143.
+#![deny(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap
+)]
+
 pub mod acl;
 pub mod alert_rules;
 pub mod automated_rollback;

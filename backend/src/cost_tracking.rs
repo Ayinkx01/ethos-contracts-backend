@@ -25,6 +25,12 @@
 //! - `GET /admin/cost/dashboard` — unified cost dashboard (fiat + gas)
 //! - `GET /admin/cost/optimizations` — optimization suggestions
 
+#![deny(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap
+)]
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -334,8 +340,13 @@ impl CostState {
                 let total: u64 = fees.iter().sum();
                 let max = *fees.iter().max().unwrap_or(&0);
                 let min = *fees.iter().min().unwrap_or(&0);
+                // `tx_count` is the length of a `Vec<u64>`, so it is
+                // provably representable as a `u64` on every supported
+                // platform; `try_from` keeps the conversion explicit and
+                // lint-clean.
                 let avg = if tx_count > 0 {
-                    total / tx_count as u64
+                    let divisor = u64::try_from(tx_count).unwrap_or(u64::MAX);
+                    total / divisor
                 } else {
                     0
                 };
@@ -460,6 +471,8 @@ impl CostState {
         // 2. Dominant gas operations
         if gas.total_fee_stroops > 0 {
             for stats in &gas.by_operation {
+                // `u64 -> f64` is a lossy widening conversion (never wraps or
+                // truncates to a smaller integer), so it is safe here.
                 let fraction = stats.total_fee_stroops as f64 / gas.total_fee_stroops as f64;
                 if fraction > 0.5 {
                     suggestions.push(OptimizationSuggestion {

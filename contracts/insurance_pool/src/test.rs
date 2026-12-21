@@ -778,3 +778,261 @@ fn closed_expired_claim_releases_its_share_of_the_reserve() {
         .file_claim(&owner_c, &3, &100, &evidence(&ctx.env));
     assert_eq!(ctx.client().process_claim(&ctx.admin, &id_c, &true), 100);
 }
+
+// ── funder accounting and reserve withdrawals (#1107) ────────────────────────
+
+/// Funds the reserve from a known funder and returns that funder's address.
+fn fund_as(ctx: &Ctx, amount: i128) -> Address {
+    let funder = Address::generate(&ctx.env);
+    ctx.mint(&funder, amount);
+    ctx.client().fund_reserve(&funder, &amount);
+    funder
+}
+
+#[test]
+fn funder_balance_tracks_contributions_and_withdrawal_returns_tokens() {
+    let ctx = Ctx::new(0);
+    let funder = fund_as(&ctx, 1_000);
+    ctx.mint(&funder, 500);
+    ctx.client().fund_reserve(&funder, &500);
+    assert_eq!(ctx.client().get_funder_balance(&funder), 1_500);
+
+    ctx.client().withdraw_funder(&funder, &400);
+
+    assert_eq!(ctx.client().get_funder_balance(&funder), 1_100);
+    assert_eq!(ctx.token().balance(&funder), 400);
+    assert_eq!(ctx.client().get_reserve(), 1_100);
+    assert_eq!(ctx.client().get_reserve(), ctx.token().balance(&ctx.id));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #19)")]
+fn funder_cannot_withdraw_more_than_own_balance() {
+    let ctx = Ctx::new(0);
+    fund_as(&ctx, 1_000);
+    let other = fund_as(&ctx, 1_000);
+    // `other` has 1_000 recorded and the reserve has 2_000, so this is limited by balance.
+    ctx.client().withdraw_funder(&other, &1_001);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #18)")]
+fn funder_withdrawal_cannot_take_capital_backing_coverage() {
+    let ctx = Ctx::new(0);
+    let funder = fund_as(&ctx, 1_000);
+    ctx.buy(1, 1_000, YEAR);
+    assert_eq!(ctx.client().get_liability(), 1_000);
+    assert_eq!(ctx.client().get_free_reserve(), 0);
+    // Balance covers this, but every unit of reserve backs the coverage.
+    ctx.client().withdraw_funder(&funder, &1);
+}
+
+#[test]
+fn admin_withdrawal_is_timelocked_then_executes() {
+    let ctx = Ctx::new(0);
+    fund_as(&ctx, 1_000);
+    let to = Address::generate(&ctx.env);
+
+    let ready_at = ctx
+        .client()
+        .propose_reserve_withdrawal(&ctx.admin, &to, &300);
+    assert_eq!(ready_at, START + RESERVE_WITHDRAWAL_DELAY_SECS);
+    assert_eq!(ctx.client().get_pending_withdrawal().unwrap().amount, 300);
+
+    // Still locked one second before the timelock ends.
+    ctx.set_time(ready_at - 1);
+    assert!(ctx
+        .client()
+        .try_execute_reserve_withdrawal(&ctx.admin)
+        .is_err());
+
+    ctx.set_time(ready_at);
+    let paid = ctx.client().execute_reserve_withdrawal(&ctx.admin);
+    assert_eq!(paid, 300);
+    assert_eq!(ctx.token().balance(&to), 300);
+    assert_eq!(ctx.client().get_reserve(), 700);
+    assert!(ctx.client().get_pending_withdrawal().is_none());
+}
+
+#[test]
+fn admin_withdrawal_is_capped_by_free_reserve_at_proposal() {
+    let ctx = Ctx::new(0);
+    fund_as(&ctx, 1_000);
+    ctx.buy(1, 800, YEAR);
+    let to = Address::generate(&ctx.env);
+
+    // Free reserve is 200, so 201 must be refused.
+    assert!(ctx
+        .client()
+        .try_propose_reserve_withdrawal(&ctx.admin, &to, &201)
+        .is_err());
+    ctx.client()
+        .propose_reserve_withdrawal(&ctx.admin, &to, &200);
+}
+
+#[test]
+fn coverage_bought_after_proposal_blocks_execution() {
+    let ctx = Ctx::new(0);
+    fund_as(&ctx, 1_000);
+    let to = Address::generate(&ctx.env);
+    let ready_at = ctx
+        .client()
+        .propose_reserve_withdrawal(&ctx.admin, &to, &600);
+
+    // New coverage of 500 leaves only 500 free, below the proposed 600.
+    ctx.buy(1, 500, YEAR);
+    ctx.set_time(ready_at);
+    assert!(ctx
+        .client()
+        .try_execute_reserve_withdrawal(&ctx.admin)
+        .is_err());
+    assert_eq!(ctx.token().balance(&to), 0);
+    assert_eq!(ctx.client().get_pending_withdrawal().unwrap().amount, 600);
+}
+
+#[test]
+fn cancelled_withdrawal_cannot_be_executed_and_slot_is_reusable() {
+    let ctx = Ctx::new(0);
+    fund_as(&ctx, 1_000);
+    let to = Address::generate(&ctx.env);
+    ctx.client()
+        .propose_reserve_withdrawal(&ctx.admin, &to, &100);
+    // A second open proposal is refused.
+    assert!(ctx
+        .client()
+        .try_propose_reserve_withdrawal(&ctx.admin, &to, &100)
+        .is_err());
+
+    ctx.client().cancel_reserve_withdrawal(&ctx.admin);
+    assert!(ctx.client().get_pending_withdrawal().is_none());
+    assert!(ctx
+        .client()
+        .try_cancel_reserve_withdrawal(&ctx.admin)
+        .is_err());
+    assert!(ctx
+        .client()
+        .try_execute_reserve_withdrawal(&ctx.admin)
+        .is_err());
+
+    ctx.client()
+        .propose_reserve_withdrawal(&ctx.admin, &to, &100);
+}
+
+#[test]
+fn only_admin_can_propose_cancel_or_execute_withdrawals() {
+    let ctx = Ctx::new(0);
+    fund_as(&ctx, 1_000);
+    let to = Address::generate(&ctx.env);
+    let stranger = Address::generate(&ctx.env);
+    assert!(ctx
+        .client()
+        .try_propose_reserve_withdrawal(&stranger, &to, &100)
+        .is_err());
+
+    ctx.client()
+        .propose_reserve_withdrawal(&ctx.admin, &to, &100);
+    assert!(ctx
+        .client()
+        .try_cancel_reserve_withdrawal(&stranger)
+        .is_err());
+    ctx.set_time(START + RESERVE_WITHDRAWAL_DELAY_SECS);
+    assert!(ctx
+        .client()
+        .try_execute_reserve_withdrawal(&stranger)
+        .is_err());
+    assert_eq!(ctx.token().balance(&to), 0);
+}
+
+// ── expired coverage remainder (#1108) ───────────────────────────────────────
+
+#[test]
+fn repurchase_releases_expired_remainder_from_liability() {
+    let ctx = Ctx::new(0);
+    let funder = fund_as(&ctx, 1_000);
+    let owner = ctx.buy(1, 1_000, YEAR);
+    // Pay out 300 so the old coverage has 700 unpaid when it expires.
+    let claim = ctx.client().file_claim(&owner, &1, &300, &evidence(&ctx.env));
+    ctx.client().process_claim(&ctx.admin, &claim, &true);
+    assert_eq!(ctx.client().get_liability(), 700);
+
+    ctx.set_time(START + YEAR);
+    ctx.buy(1, 100, YEAR);
+
+    // Only the new 100 is owed. The old 700 was released, not left in liability.
+    assert_eq!(ctx.client().get_liability(), 100);
+    // Reserve is 700, so free reserve is 600. The old remainder is not counted.
+    assert_eq!(ctx.client().get_free_reserve(), 600);
+    assert!(ctx.client().try_withdraw_funder(&funder, &601).is_err());
+    ctx.client().withdraw_funder(&funder, &600);
+}
+
+#[test]
+fn settle_expired_releases_remainder_once() {
+    let ctx = Ctx::new(0);
+    fund_as(&ctx, 1_000);
+    ctx.buy(1, 1_000, YEAR);
+    assert_eq!(ctx.client().get_free_reserve(), 0);
+
+    ctx.set_time(START + YEAR);
+    assert_eq!(ctx.client().settle_expired(&1), 1_000);
+    assert_eq!(ctx.client().get_liability(), 0);
+    assert_eq!(ctx.client().get_free_reserve(), 1_000);
+    assert_eq!(ctx.client().get_coverage(&1).unwrap().remaining, 0);
+
+    // Nothing is left to release on a second call.
+    assert_eq!(ctx.client().settle_expired(&1), 0);
+}
+
+#[test]
+fn settle_expired_rejects_active_coverage() {
+    let ctx = Ctx::new(0);
+    fund_as(&ctx, 1_000);
+    ctx.buy(1, 1_000, YEAR);
+    ctx.set_time(START + YEAR - 1);
+    assert!(ctx.client().try_settle_expired(&1).is_err());
+    assert_eq!(ctx.client().get_liability(), 1_000);
+}
+
+#[test]
+fn settle_expired_rejects_coverage_with_pending_claim() {
+    let ctx = Ctx::new(0);
+    fund_as(&ctx, 1_000);
+    let owner = ctx.buy(1, 1_000, YEAR);
+    ctx.client().file_claim(&owner, &1, &400, &evidence(&ctx.env));
+
+    ctx.set_time(START + YEAR);
+    assert!(ctx.client().try_settle_expired(&1).is_err());
+    assert_eq!(ctx.client().get_liability(), 1_000);
+}
+
+#[test]
+fn settle_expired_rejects_unknown_vault() {
+    let ctx = Ctx::new(0);
+    assert!(ctx.client().try_settle_expired(&99).is_err());
+}
+
+// ── version entry point (#1109) ──────────────────────────────────────────────
+
+#[test]
+fn version_matches_crate_version() {
+    let ctx = Ctx::new(RATE_BPS);
+    assert_eq!(
+        ctx.client().version(),
+        soroban_sdk::String::from_str(&ctx.env, env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[test]
+fn version_matches_the_crate_version() {
+    // The constructor runs at deployment, so there is no uninitialised state to
+    // query; `version` is checked on a freshly deployed pool.
+    let env = Env::default();
+    let admin = Address::generate(&env);
+    let token = Address::generate(&env);
+    let id = env.register(InsurancePool, (&admin, &token, &500u32));
+    let client = InsurancePoolClient::new(&env, &id);
+    assert_eq!(
+        client.version(),
+        soroban_sdk::String::from_str(&env, env!("CARGO_PKG_VERSION"))
+    );
+}

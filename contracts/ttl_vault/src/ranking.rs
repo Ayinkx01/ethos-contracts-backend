@@ -271,8 +271,7 @@ mod tests {
     };
 
     fn distributed_events(env: &Env) -> StdVec<DistributedByRankEvent> {
-        env.events()
-            .all()
+        crate::test_event_support::events_all(&env)
             .iter()
             .filter_map(|event| {
                 let topics: Vec<Val> = event.1.clone().into_val(env);
@@ -597,12 +596,14 @@ mod tests {
             set_rank(&env, &admin, alice, 1);
         });
 
-        assert!(env.events().all().iter().any(|event| {
-            let topics: Vec<Val> = event.1.clone().into_val(&env);
-            topics
-                .get(0)
-                .and_then(|topic| topic.try_into_val(&env).ok())
-                .is_some_and(|topic: soroban_sdk::Symbol| topic == RANKING_SET_TOPIC)
-        }));
+        assert!(crate::test_event_support::events_all(&env)
+            .iter()
+            .any(|event| {
+                let topics: Vec<Val> = event.1.clone().into_val(&env);
+                topics
+                    .get(0)
+                    .and_then(|topic| topic.try_into_val(&env).ok())
+                    .is_some_and(|topic: soroban_sdk::Symbol| topic == RANKING_SET_TOPIC)
+            }));
     }
 }
