@@ -720,6 +720,55 @@ fn vault_status_from_str(s: &str) -> crate::models::VaultStatus {
 /// notification subscriptions and audit rows survive restarts (#690).
 pub const DEFAULT_DB_PATH: &str = "/var/lib/ethos-protocol/ethos-protocol.db";
 
+/// Maximum length (in characters) accepted for a full-text search query (#1129).
+pub const MAX_SEARCH_QUERY_LEN: usize = 256;
+
+/// Maximum number of rows returned by a full-text search (#1129).
+pub const MAX_SEARCH_RESULTS: i64 = 100;
+
+/// Apply connection-level PRAGMAs to a freshly opened SQLite connection (#1130).
+///
+/// * `busy_timeout` makes concurrent readers/writers wait instead of failing
+///   immediately with `SQLITE_BUSY`.
+/// * `journal_mode = WAL` lets readers proceed while a writer is active.
+/// * `synchronous = NORMAL` is safe with WAL and reduces fsync overhead.
+fn configure_connection_pragmas(
+    conn: &Connection,
+    timeout: std::time::Duration,
+) -> Result<(), rusqlite::Error> {
+    let busy_ms = timeout.as_millis().min(i64::MAX as u128) as i64;
+    conn.busy_timeout(timeout)?;
+    conn.execute_batch(&format!(
+        "PRAGMA busy_timeout = {busy_ms};
+         PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;"
+    ))?;
+    Ok(())
+}
+
+/// Escape SQL `LIKE` wildcards (`\`, `%`, `_`) in user input and wrap the
+/// result in `%...%` for a substring match using `ESCAPE '\'` (#1129).
+pub fn escape_like_pattern(query: &str) -> String {
+    let mut escaped = String::with_capacity(query.len() + 2);
+    escaped.push('%');
+    for ch in query.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            other => escaped.push(other),
+        }
+    }
+    escaped.push('%');
+    escaped
+}
+
+/// Truncate a search query to at most [`MAX_SEARCH_QUERY_LEN`] characters (#1129).
+pub fn cap_search_query(query: &str) -> String {
+    query.chars().take(MAX_SEARCH_QUERY_LEN).collect()
+}
+
 /// Sentinel for an in-process SQLite database. Everything written to it is lost
 /// when the process exits.
 pub const EPHEMERAL_DB_PATH: &str = ":memory:";
@@ -883,6 +932,7 @@ impl Db {
         let timeout = std::time::Duration::from_secs(u64::from(config.timeout_secs));
         let target = resolve_target(path);
         let conn = open_writer(&target, timeout)?;
+        configure_connection_pragmas(&conn, timeout)?;
         let read_pool = ReadPool::new(
             &target,
             config.min as usize,
@@ -3794,6 +3844,34 @@ impl Db {
         }
         Ok(out)
     }
+
+    /// Full-text search over indexed vault titles and content (#1129).
+    ///
+    /// Wildcards in `query` are escaped so `%` and `_` match literally, the
+    /// query length is capped at [`MAX_SEARCH_QUERY_LEN`], and the number of
+    /// returned rows is capped at [`MAX_SEARCH_RESULTS`].
+    pub fn search_full_text(
+        &self,
+        query: &str,
+    ) -> Result<Vec<(String, String, String)>, rusqlite::Error> {
+        let capped = cap_search_query(query);
+        let pattern = escape_like_pattern(&capped);
+        let binding = self.reader();
+        let mut stmt = binding.prepare(
+            r"SELECT vault_id, title, content
+              FROM full_text_search_index
+              WHERE title LIKE ?1 ESCAPE '\' OR content LIKE ?1 ESCAPE '\'
+              LIMIT ?2",
+        )?;
+        let iter = stmt.query_map(params![pattern, MAX_SEARCH_RESULTS], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+        let mut out = Vec::new();
+        for item in iter {
+            out.push(item?);
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -4096,6 +4174,155 @@ mod tests {
         drop(db_a);
         drop(db_b);
         let _ = std::fs::remove_file(path_str);
+    }
+
+    #[test]
+    fn test_full_text_search_escapes_wildcards() {
+        let path = std::env::temp_dir().join(format!(
+            "ethos_fts_wildcards_{}.sqlite3",
+            uuid::Uuid::new_v4()
+        ));
+        let path_str = path.to_str().expect("path should be valid UTF-8");
+        let db = Db::open(path_str).expect("Db::open should succeed");
+        db.migrate().expect("migrate should succeed");
+
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = db.conn.lock().unwrap_or_else(|p| p.into_inner());
+            for (id, title, content) in [
+                ("1", "100% done", "literal percent"),
+                ("2", "1000 done", "no percent here"),
+                ("3", "snake_case", "literal underscore"),
+                ("4", "snakeXcase", "no underscore here"),
+            ] {
+                conn.execute(
+                    "INSERT INTO full_text_search_index (id, vault_id, title, content, created_at, indexed_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![id, format!("v{id}"), title, content, now, now],
+                )
+                .unwrap();
+            }
+        }
+
+        // `%` must match literally, not as a wildcard.
+        let percent = db.search_full_text("100%").expect("search should succeed");
+        assert_eq!(percent.len(), 1, "expected only the literal percent row");
+        assert_eq!(percent[0].0, "v1");
+
+        // `_` must match literally, not as a single-character wildcard.
+        let underscore = db.search_full_text("snake_case").expect("search should succeed");
+        assert_eq!(underscore.len(), 1, "expected only the literal underscore row");
+        assert_eq!(underscore[0].0, "v3");
+
+        // A bare `%` should not match every row.
+        let bare = db.search_full_text("%").expect("search should succeed");
+        assert_eq!(bare.len(), 1, "bare % should only match rows containing a literal %");
+
+        drop(db);
+        let _ = std::fs::remove_file(path_str);
+    }
+
+    #[test]
+    fn test_full_text_search_caps_query_length_and_results() {
+        assert_eq!(cap_search_query(&"a".repeat(1000)).chars().count(), MAX_SEARCH_QUERY_LEN);
+
+        let path = std::env::temp_dir().join(format!(
+            "ethos_fts_caps_{}.sqlite3",
+            uuid::Uuid::new_v4()
+        ));
+        let path_str = path.to_str().expect("path should be valid UTF-8");
+        let db = Db::open(path_str).expect("Db::open should succeed");
+        db.migrate().expect("migrate should succeed");
+
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = db.conn.lock().unwrap_or_else(|p| p.into_inner());
+            for i in 0..(MAX_SEARCH_RESULTS + 25) {
+                conn.execute(
+                    "INSERT INTO full_text_search_index (id, vault_id, title, content, created_at, indexed_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        i.to_string(),
+                        format!("v{i}"),
+                        format!("matchme {i}"),
+                        "content",
+                        now,
+                        now
+                    ],
+                )
+                .unwrap();
+            }
+        }
+
+        let results = db.search_full_text("matchme").expect("search should succeed");
+        assert_eq!(
+            results.len() as i64,
+            MAX_SEARCH_RESULTS,
+            "result size should be capped at MAX_SEARCH_RESULTS"
+        );
+
+        // An over-long query is truncated rather than rejected.
+        let long_query = format!("{}matchme", "x".repeat(MAX_SEARCH_QUERY_LEN + 50));
+        let capped = db.search_full_text(&long_query).expect("search should succeed");
+        assert!(capped.is_empty(), "truncated query should not match");
+
+        drop(db);
+        let _ = std::fs::remove_file(path_str);
+    }
+
+    #[test]
+    fn test_concurrent_readers_and_writers_no_busy_errors() {
+        let path = std::env::temp_dir().join(format!(
+            "ethos_concurrency_{}.sqlite3",
+            uuid::Uuid::new_v4()
+        ));
+        let path_str = path.to_str().expect("path should be valid UTF-8").to_string();
+
+        let db = Arc::new(Db::open(&path_str).expect("Db::open should succeed"));
+        db.migrate().expect("migrate should succeed");
+
+        // Verify WAL mode and busy_timeout were applied.
+        {
+            let conn = db.conn.lock().unwrap_or_else(|p| p.into_inner());
+            let journal_mode: String = conn
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .expect("journal_mode query should succeed");
+            assert_eq!(journal_mode.to_lowercase(), "wal");
+            let busy_timeout: i64 = conn
+                .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+                .expect("busy_timeout query should succeed");
+            assert!(busy_timeout > 0, "busy_timeout should be set");
+        }
+
+        let mut handles = Vec::new();
+        for t in 0..4 {
+            let db = Arc::clone(&db);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..25 {
+                    let mut vault = make_test_vault(&format!("w{t}-{i}"));
+                    vault.owner = format!("owner{t}");
+                    db.insert_vault(vault)
+                        .expect("concurrent insert should not fail with SQLITE_BUSY");
+                }
+            }));
+        }
+        for t in 0..4 {
+            let db = Arc::clone(&db);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..25 {
+                    let _ = db.get_vault(&format!("w{t}-{i}"));
+                    let _ = db.search_full_text("anything");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker thread should not panic");
+        }
+
+        drop(db);
+        let _ = std::fs::remove_file(&path_str);
+        let _ = std::fs::remove_file(format!("{path_str}-wal"));
+        let _ = std::fs::remove_file(format!("{path_str}-shm"));
     }
 
     #[test]
