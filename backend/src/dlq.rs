@@ -112,6 +112,15 @@ impl DlqState {
             http_client: Client::new(),
         }
     }
+
+    /// Construct a DLQ state that shares an existing (e.g. timeout-bounded)
+    /// HTTP client instead of creating a fresh default one.
+    pub fn with_http_client(http_client: Client) -> Self {
+        Self {
+            store: create_dlq_store(),
+            http_client,
+        }
+    }
 }
 
 impl Default for DlqState {
@@ -152,6 +161,29 @@ pub fn route_to_dlq(
     tracing::warn!(dlq_id = %entry.id, source = %entry.source, "delivery routed to dead-letter queue");
 
     entry
+}
+
+/// Record an alert that could not be delivered (e.g. no async runtime was
+/// available to drive the HTTP request) so it can be inspected and replayed.
+///
+/// The payload is stored verbatim under an `alert:<rule_id>` source with the
+/// alert's target URL (when known) so `replay_dlq_entries` can retry it.
+pub fn record_undelivered_alert(
+    state: &DlqState,
+    rule_id: impl Into<String>,
+    target: Option<String>,
+    payload: serde_json::Value,
+    error: impl Into<String>,
+) -> DlqEntry {
+    let rule_id = rule_id.into();
+    route_to_dlq(
+        state,
+        format!("alert:{rule_id}"),
+        target,
+        payload,
+        error,
+        1,
+    )
 }
 
 // ── Handlers ────────────────────────────────────────────────────────────────
