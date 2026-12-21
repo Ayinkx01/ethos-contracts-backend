@@ -29,8 +29,7 @@ impl Ctx {
             .register_stellar_asset_contract_v2(token_admin)
             .address();
         let admin = Address::generate(&env);
-        let id = env.register_contract(None, InsurancePool);
-        InsurancePoolClient::new(&env, &id).initialize(&admin, &token, &rate_bps);
+        let id = env.register(InsurancePool, (&admin, &token, &rate_bps));
 
         Self {
             env,
@@ -112,30 +111,14 @@ fn quote_premium_rejects_zero_amount_and_duration() {
 // ── admin and setup ──────────────────────────────────────────────────────────
 
 #[test]
-fn initialize_twice_is_rejected() {
-    let ctx = Ctx::new(RATE_BPS);
-    let err = ctx
-        .client()
-        .try_initialize(&ctx.admin, &ctx.token, &RATE_BPS)
-        .unwrap_err()
-        .unwrap();
-    assert_eq!(err, InsuranceError::AlreadyInitialized.into());
-}
-
-#[test]
-fn initialize_rejects_rate_above_maximum() {
+#[should_panic]
+fn constructor_rejects_rate_above_maximum() {
     let env = Env::default();
     env.mock_all_auths();
     let admin = Address::generate(&env);
     let token = Address::generate(&env);
-    let id = env.register_contract(None, InsurancePool);
-    let client = InsurancePoolClient::new(&env, &id);
-
-    let err = client
-        .try_initialize(&admin, &token, &(MAX_PREMIUM_RATE_BPS + 1))
-        .unwrap_err()
-        .unwrap();
-    assert_eq!(err, InsuranceError::InvalidRate.into());
+    // Deployment itself fails, so no contract is created with a bad rate.
+    env.register(InsurancePool, (&admin, &token, &(MAX_PREMIUM_RATE_BPS + 1)));
 }
 
 #[test]

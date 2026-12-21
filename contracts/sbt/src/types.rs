@@ -15,7 +15,7 @@ pub const MAX_IDENTITY_PROOF_SIZE: u32 = 4096;
 /// How long a cached holder lookup is considered fresh.
 pub const HOLDER_CACHE_TTL_SECONDS: u64 = 300;
 
-/// Number of one-time recovery codes issued per `generate_sbt_recovery_codes` call.
+/// Number of one-time recovery codes an owner commits per `commit_sbt_recovery_codes` call.
 pub const RECOVERY_CODE_COUNT: u32 = 5;
 /// Recovery attempts allowed per `RECOVERY_ATTEMPT_WINDOW_SECONDS` window, per SBT.
 pub const RECOVERY_MAX_ATTEMPTS: u32 = 5;

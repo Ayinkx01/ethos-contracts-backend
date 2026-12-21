@@ -26,8 +26,8 @@ The stub `zk_verifier` contract provides:
 ### Signature of Key Functions
 
 ```rust
-/// Initialize the contract with an admin address.
-pub fn initialize(env: Env, admin: Address)
+/// Constructor: sets the admin as part of deployment (no separate initialize call).
+pub fn __constructor(env: Env, admin: Address)
 
 /// Register a trusted oracle. Admin only.
 pub fn register_oracle(env: Env, oracle: Address)
@@ -794,9 +794,8 @@ fn test_oracle_attestation_flow() {
     let env = Env::default();
     let contract = ZkVerifierContract::new(&env);
     
-    // 1. Initialize with admin
+    // 1. The admin is passed to the constructor at deploy time
     let admin = Address::generate(&env);
-    contract.initialize(admin.clone());
     
     // 2. Register oracle
     let oracle = Address::generate(&env);
@@ -845,7 +844,7 @@ fn test_oracle_attestation_flow() {
 | 2 | EmptyClaim | Claim bytes are empty |
 | 3 | ProofTooLarge | Proof exceeds 4 KB |
 | 4 | ClaimTooLarge | Claim exceeds 1 KB |
-| 5 | AlreadyInitialized | Contract already initialized |
+| 5 | AlreadyInitialized | Not returned since the admin moved to the deploy-time constructor; code kept for stability |
 | 6 | NotInitialized | Contract has not been initialized |
 | 7 | OracleNotFound | Oracle address not registered (also used when a non-oracle attempts to vote) |
 | 8 | CredentialNotFound | No credential exists with the given id |
