@@ -1389,3 +1389,280 @@ mod simulator_tests {
         assert_eq!(scenarios[0]["confidence"], "low");
     }
 }
+
+// ── #1131: vault_id index usage tests ────────────────────────────────────────
+
+#[cfg(test)]
+mod vault_id_index_tests {
+    use ethos_protocol_backend::db::Db;
+    use std::sync::Arc;
+
+    fn migrated_db() -> Arc<Db> {
+        let db = Arc::new(Db::open(":memory:").unwrap());
+        db.migrate().unwrap();
+        db
+    }
+
+    /// Runs `EXPLAIN QUERY PLAN <sql>` and returns the concatenated plan detail.
+    fn query_plan(db: &Db, sql: &str) -> String {
+        let conn = db.conn().expect("failed to get connection");
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .expect("failed to prepare EXPLAIN QUERY PLAN");
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(3))
+            .expect("failed to run EXPLAIN QUERY PLAN");
+        let mut plan = String::new();
+        for row in rows {
+            plan.push_str(&row.expect("failed to read plan row"));
+            plan.push('\n');
+        }
+        plan
+    }
+
+    fn assert_uses_index(db: &Db, sql: &str, index_name: &str) {
+        let plan = query_plan(db, sql);
+        assert!(
+            plan.contains(index_name),
+            "expected query plan to use index `{index_name}`, got:\n{plan}\nfor query: {sql}"
+        );
+    }
+
+    #[test]
+    fn test_reminder_preferences_uses_vault_id_index() {
+        let db = migrated_db();
+        assert_uses_index(
+            &db,
+            "SELECT * FROM reminder_preferences WHERE vault_id = 1",
+            "idx_reminder_preferences_vault_id",
+        );
+    }
+
+    #[test]
+    fn test_ttl_insurance_policies_uses_vault_id_index() {
+        let db = migrated_db();
+        assert_uses_index(
+            &db,
+            "SELECT * FROM ttl_insurance_policies WHERE vault_id = 1",
+            "idx_ttl_insurance_policies_vault_id",
+        );
+    }
+
+    #[test]
+    fn test_two_factor_config_uses_vault_id_index() {
+        let db = migrated_db();
+        assert_uses_index(
+            &db,
+            "SELECT * FROM two_factor_config WHERE vault_id = 1",
+            "idx_two_factor_config_vault_id",
+        );
+    }
+
+    #[test]
+    fn test_vault_subscriptions_uses_vault_id_index() {
+        let db = migrated_db();
+        assert_uses_index(
+            &db,
+            "SELECT * FROM vault_subscriptions WHERE vault_id = 1",
+            "idx_vault_subscriptions_vault_id",
+        );
+    }
+
+    #[test]
+    fn test_conflict_resolutions_uses_vault_id_index() {
+        let db = migrated_db();
+        assert_uses_index(
+            &db,
+            "SELECT * FROM conflict_resolutions WHERE vault_id = 1",
+            "idx_conflict_resolutions_vault_id",
+        );
+    }
+
+    #[test]
+    fn test_full_text_search_index_uses_vault_id_index() {
+        let db = migrated_db();
+        assert_uses_index(
+            &db,
+            "SELECT * FROM full_text_search_index WHERE vault_id = 1",
+            "idx_full_text_search_index_vault_id",
+        );
+    }
+
+    #[test]
+    fn test_snapshots_uses_vault_id_index() {
+        let db = migrated_db();
+        assert_uses_index(
+            &db,
+            "SELECT * FROM snapshots WHERE vault_id = 1",
+            "idx_snapshots_vault_id",
+        );
+    }
+
+    #[test]
+    fn test_vault_metadata_uses_vault_id_index() {
+        let db = migrated_db();
+        assert_uses_index(
+            &db,
+            "SELECT * FROM vault_metadata WHERE vault_id = 1",
+            "idx_vault_metadata_vault_id",
+        );
+    }
+
+    #[test]
+    fn test_user_presence_uses_vault_id_index() {
+        let db = migrated_db();
+        assert_uses_index(
+            &db,
+            "SELECT * FROM user_presence WHERE vault_id = 1",
+            "idx_user_presence_vault_id",
+        );
+    }
+}
+
+// ── #1132: request string length limit tests ─────────────────────────────────
+
+#[cfg(test)]
+mod request_length_limit_tests {
+    use super::{post_json, test_app};
+    use axum::http::StatusCode;
+
+    /// Maximum allowed length for `owner` in reminder/subscription requests.
+    const MAX_OWNER_LEN: usize = 128;
+
+    fn owner_of_len(len: usize) -> String {
+        "a".repeat(len)
+    }
+
+    #[tokio::test]
+    async fn test_subscription_owner_at_limit_is_accepted() {
+        let body = serde_json::json!({
+            "owner": owner_of_len(MAX_OWNER_LEN),
+            "channels": ["email"],
+            "frequency": "daily"
+        });
+        let res = post_json(test_app(), "/api/vaults/1/subscriptions", body).await;
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_subscription_owner_just_below_limit_is_accepted() {
+        let body = serde_json::json!({
+            "owner": owner_of_len(MAX_OWNER_LEN - 1),
+            "channels": ["email"],
+            "frequency": "daily"
+        });
+        let res = post_json(test_app(), "/api/vaults/1/subscriptions", body).await;
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_subscription_owner_just_above_limit_is_rejected() {
+        let body = serde_json::json!({
+            "owner": owner_of_len(MAX_OWNER_LEN + 1),
+            "channels": ["email"],
+            "frequency": "daily"
+        });
+        let res = post_json(test_app(), "/api/vaults/1/subscriptions", body).await;
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            text.contains("owner"),
+            "expected 422 body to name the offending field `owner`, got: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_notification_token_at_limit_is_accepted() {
+        let body = serde_json::json!({
+            "owner": "owner-1",
+            "token": "t".repeat(512),
+            "platform": "ios",
+        });
+        let res = post_json(test_app(), "/api/notifications/register", body).await;
+        assert_eq!(res.status(), StatusCode::CREATED);
+    }
+
+    #[tokio::test]
+    async fn test_notification_token_above_limit_is_rejected() {
+        let body = serde_json::json!({
+            "owner": "owner-1",
+            "token": "t".repeat(513),
+            "platform": "ios",
+        });
+        let res = post_json(test_app(), "/api/notifications/register", body).await;
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            text.contains("token"),
+            "expected 422 body to name the offending field `token`, got: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_tenant_name_at_limit_is_accepted() {
+        let body = serde_json::json!({
+            "name": "n".repeat(128),
+            "owner": "owner-1",
+        });
+        let res = post_json(test_app(), "/api/tenants", body).await;
+        assert_eq!(res.status(), StatusCode::CREATED);
+    }
+
+    #[tokio::test]
+    async fn test_tenant_name_above_limit_is_rejected() {
+        let body = serde_json::json!({
+            "name": "n".repeat(129),
+            "owner": "owner-1",
+        });
+        let res = post_json(test_app(), "/api/tenants", body).await;
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            text.contains("name"),
+            "expected 422 body to name the offending field `name`, got: {text}"
+        );
+    }
+}
+
+// ── #1134: /metrics authentication tests ─────────────────────────────────────
+
+#[cfg(test)]
+mod metrics_auth_tests {
+    use super::{get_req, test_app};
+    use axum::http::StatusCode;
+
+    #[tokio::test]
+    async fn test_metrics_unauthenticated_scrape_is_rejected() {
+        let res = get_req(test_app(), "/metrics").await;
+        assert!(
+            res.status() == StatusCode::UNAUTHORIZED || res.status() == StatusCode::FORBIDDEN,
+            "expected unauthenticated /metrics scrape to be rejected with 401/403, got {}",
+            res.status()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_metrics_authenticated_scrape_succeeds() {
+        let app = test_app();
+        let res = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/metrics")
+                    .header("authorization", "Bearer test-token")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+}

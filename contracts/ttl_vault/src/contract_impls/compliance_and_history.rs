@@ -487,10 +487,9 @@ impl TtlVaultContract {
     /// the previous snapshot are stored (differentially compressed), with a
     /// full checkpoint every `incremental_snapshots::FULL_SNAPSHOT_INTERVAL`
     /// snapshots. Anyone may call this. Returns the snapshot sequence number.
-    pub fn create_incremental_snapshot(env: Env, vault_id: u64) -> u32 {
+    pub fn create_incremental_snapshot(env: Env, vault_id: u64) -> Result<u32, ContractError> {
         let vault = Self::load_vault(&env, vault_id);
         incremental_snapshots::create_snapshot(&env, vault_id, &vault)
-            .unwrap_or_else(|e| panic_with_error!(&env, e))
     }
 
     /// Reconstructs the full vault state at snapshot `sequence`.
@@ -533,5 +532,67 @@ impl TtlVaultContract {
     /// Returns how many incremental snapshots exist for a vault.
     pub fn get_incremental_snapshot_count(env: Env, vault_id: u64) -> u32 {
         incremental_snapshots::get_snapshot_count(&env, vault_id)
+    }
+
+    /// Captures the state of a vault at a specific point in time.
+    ///
+    /// Only the vault owner may create snapshots. Snapshot history is capped
+    /// at 1,000 entries per vault and the oldest entry is evicted when the cap
+    /// is exceeded, so letting arbitrary callers write snapshots would allow
+    /// them to evict the owner's history. Requiring owner authorisation closes
+    /// that path.
+    ///
+    /// # Arguments
+    /// * `env` - The Soroban environment
+    /// * `vault_id` - The unique identifier of the vault
+    ///
+    /// # Returns
+    /// `Some(content_hash)` on success, `None` if the vault does not exist
+    ///
+    /// # Panics
+    /// * Panics if the vault owner has not authorised the call
+    pub fn create_vault_snapshot(env: Env, vault_id: u64) -> Option<Bytes> {
+        let vault = Self::try_load_vault(&env, vault_id)?;
+        vault.owner.require_auth();
+        let owner = vault.owner.clone();
+        let timestamp = env.ledger().timestamp();
+        let vault_bytes = vault.clone().to_xdr(&env);
+        let content_hash: BytesN<32> = env.crypto().sha256(&vault_bytes).into();
+
+        let snapshot = VaultSnapshot {
+            vault,
+            timestamp,
+            content_hash: content_hash.clone(),
+        };
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::VaultSnapshot(vault_id, timestamp), &snapshot);
+
+        // Update the list of snapshot timestamps for this vault
+        let mut timestamps: Vec<u64> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::VaultSnapshotTimestamps(vault_id))
+            .unwrap_or_else(|| Vec::new(&env));
+
+        timestamps.push_back(timestamp);
+
+        // Limit snapshots to the last 1000 per vault
+        if timestamps.len() > 1000 {
+            if let Some(oldest_timestamp) = timestamps.first() {
+                env.storage()
+                    .persistent()
+                    .remove(&DataKey::VaultSnapshot(vault_id, oldest_timestamp));
+                timestamps.remove(0);
+            }
+        }
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::VaultSnapshotTimestamps(vault_id), &timestamps);
+
+        crate::state_events::emit_state_changed(&env, Some(vault_id), Some(owner), "vault_snapshot");
+        Some(content_hash.into())
     }
 }
