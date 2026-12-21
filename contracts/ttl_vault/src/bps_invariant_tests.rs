@@ -62,7 +62,7 @@ fn bps_sum_invariant_after_set_beneficiaries() {
     ];
     client.set_beneficiaries(&vault_id, &owner, &entries);
 
-    let stored = client.get_vault(&vault_id).beneficiaries;
+    let stored = client.get_vault(&vault_id).unwrap().beneficiaries;
     assert_eq!(
         bps_sum(&stored),
         10_000,
@@ -95,7 +95,7 @@ fn bps_sum_invariant_after_cap_application() {
     client.set_beneficiaries(&vault_id, &owner, &entries);
 
     // BPS allocation stored in the vault remains unchanged after cap operations
-    let stored = client.get_vault(&vault_id).beneficiaries;
+    let stored = client.get_vault(&vault_id).unwrap().beneficiaries;
     assert_eq!(
         bps_sum(&stored),
         10_000,
@@ -125,7 +125,10 @@ fn bps_sum_invariant_two_beneficiaries_equal_split() {
     ];
     client.set_beneficiaries(&vault_id, &owner, &entries);
 
-    assert_eq!(bps_sum(&client.get_vault(&vault_id).beneficiaries), 10_000);
+    assert_eq!(
+        bps_sum(&client.get_vault(&vault_id).unwrap().beneficiaries),
+        10_000
+    );
 }
 
 #[test]
@@ -144,7 +147,10 @@ fn bps_sum_invariant_single_beneficiary_full_allocation() {
     ];
     client.set_beneficiaries(&vault_id, &owner, &entries);
 
-    assert_eq!(bps_sum(&client.get_vault(&vault_id).beneficiaries), 10_000);
+    assert_eq!(
+        bps_sum(&client.get_vault(&vault_id).unwrap().beneficiaries),
+        10_000
+    );
 }
 
 #[test]
@@ -209,7 +215,7 @@ proptest! {
         ];
         client.set_beneficiaries(&vault_id, &owner, &entries);
 
-        let stored = client.get_vault(&vault_id).beneficiaries;
+        let stored = client.get_vault(&vault_id).unwrap().beneficiaries;
         prop_assert_eq!(bps_sum(&stored), 10_000);
     }
 }

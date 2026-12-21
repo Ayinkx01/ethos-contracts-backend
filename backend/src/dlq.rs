@@ -112,6 +112,15 @@ impl DlqState {
             http_client: Client::new(),
         }
     }
+
+    /// Construct a DLQ state that shares an existing (e.g. timeout-bounded)
+    /// HTTP client instead of creating a fresh default one.
+    pub fn with_http_client(http_client: Client) -> Self {
+        Self {
+            store: create_dlq_store(),
+            http_client,
+        }
+    }
 }
 
 impl Default for DlqState {
@@ -154,6 +163,29 @@ pub fn route_to_dlq(
     entry
 }
 
+/// Record an alert that could not be delivered (e.g. no async runtime was
+/// available to drive the HTTP request) so it can be inspected and replayed.
+///
+/// The payload is stored verbatim under an `alert:<rule_id>` source with the
+/// alert's target URL (when known) so `replay_dlq_entries` can retry it.
+pub fn record_undelivered_alert(
+    state: &DlqState,
+    rule_id: impl Into<String>,
+    target: Option<String>,
+    payload: serde_json::Value,
+    error: impl Into<String>,
+) -> DlqEntry {
+    let rule_id = rule_id.into();
+    route_to_dlq(
+        state,
+        format!("alert:{rule_id}"),
+        target,
+        payload,
+        error,
+        1,
+    )
+}
+
 // ── Handlers ────────────────────────────────────────────────────────────────
 
 /// `GET /admin/dlq` — inspect dead-lettered entries, optionally filtered.
@@ -164,18 +196,24 @@ pub async fn list_dlq_entries(
 ) -> Result<Json<Vec<DlqEntry>>, ApiError> {
     authorize_admin(&headers)?;
 
+    let status_filter = match query.status.as_deref() {
+        None => None,
+        Some("pending") => Some(DlqStatus::Pending),
+        Some("replayed") => Some(DlqStatus::Replayed),
+        Some("replay_failed") => Some(DlqStatus::ReplayFailed),
+        Some(other) => {
+            return Err(ApiError::BadRequest(format!(
+                "invalid status filter '{other}'; expected one of: pending, replayed, replay_failed"
+            )))
+        }
+    };
+
     let store = state.store.lock().unwrap_or_else(|p| p.into_inner());
     let mut entries: Vec<DlqEntry> = store
         .values()
         .filter(|e| {
-            if let Some(ref status) = query.status {
-                let matches = match status.as_str() {
-                    "pending" => e.status == DlqStatus::Pending,
-                    "replayed" => e.status == DlqStatus::Replayed,
-                    "replay_failed" => e.status == DlqStatus::ReplayFailed,
-                    _ => true,
-                };
-                if !matches {
+            if let Some(ref status) = status_filter {
+                if &e.status != status {
                     return false;
                 }
             }
@@ -311,5 +349,33 @@ fn mark_status(state: &DlqState, id: &str, status: DlqStatus) {
         entry.status = status;
         entry.last_attempt_at = Utc::now();
         entry.attempts += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn list_dlq_entries_rejects_unknown_status_filter() {
+        let state = Arc::new(DlqState::new());
+        route_to_dlq(
+            &state,
+            "webhook:test",
+            Some("http://example.invalid/hook".to_string()),
+            serde_json::json!({ "hello": "world" }),
+            "connection refused",
+            3,
+        );
+
+        let query = ListDlqQuery {
+            status: Some("pendng".to_string()),
+            source: None,
+            limit: None,
+        };
+
+        let result = list_dlq_entries(State(state), Query(query), HeaderMap::new()).await;
+        let err = result.expect_err("unknown status filter should be rejected");
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
     }
 }

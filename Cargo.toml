@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "contracts/escrow",
     "contracts/ttl_vault",
     "contracts/zk_verifier",
     "contracts/sbt",

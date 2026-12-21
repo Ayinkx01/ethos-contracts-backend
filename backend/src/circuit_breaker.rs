@@ -304,6 +304,26 @@ impl CircuitBreaker {
         }
     }
 
+    /// Whether the breaker has been open long enough to allow a half-open probe.
+    ///
+    /// A missing `opened_at` timestamp while in the open state is a corrupt
+    /// state: it is logged and treated as a fresh open period (not yet elapsed)
+    /// so the breaker never transitions to half-open immediately.
+    fn open_duration_elapsed(&self) -> bool {
+        let opened_at = *self.opened_at.lock().unwrap_or_else(|p| p.into_inner());
+        match opened_at {
+            Some(at) => at.elapsed() >= self.config.open_duration,
+            None => {
+                eprintln!(
+                    "circuit breaker '{}' is open without a recorded opened_at timestamp; \
+                     treating as a fresh open period",
+                    self.name
+                );
+                false
+            }
+        }
+    }
+
     fn acquire_call_permit(&self) -> Option<CallPermit<'_>> {
         match self.state() {
             CircuitState::Closed => Some(CallPermit(None)),
@@ -745,6 +765,26 @@ mod tests {
         assert_eq!(cb.state(), CircuitState::HalfOpen);
         assert!(cb.call(ok_call).is_ok());
         assert_eq!(cb.state(), CircuitState::Closed);
+    }
+
+    #[test]
+    fn open_without_timestamp_does_not_transition_to_half_open() {
+        let cfg = CircuitBreakerConfig {
+            failure_threshold: 1,
+            open_duration: Duration::from_millis(0),
+            ..CircuitBreakerConfig::default()
+        };
+        let cb = CircuitBreaker::new("test-missing-timestamp", cfg);
+        let _ = cb.call(err_call);
+        assert_eq!(cb.state(), CircuitState::Open);
+
+        // Simulate a corrupt state: open with no recorded timestamp.
+        *cb.opened_at.lock().unwrap_or_else(|p| p.into_inner()) = None;
+
+        assert!(!cb.allow_call());
+        assert_eq!(cb.state(), CircuitState::Open);
+        assert!(matches!(cb.call(ok_call), Err(CircuitBreakerError::Rejected)));
+        assert_eq!(cb.state(), CircuitState::Open);
     }
 
     #[test]
