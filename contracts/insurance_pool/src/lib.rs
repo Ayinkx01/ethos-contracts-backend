@@ -76,6 +76,13 @@ pub const MAX_COVERAGE_DURATION: u64 = 2 * 365 * 86_400;
 const TTL_THRESHOLD: u32 = 518_400; // about 30 days
 const TTL_EXTEND_TO: u32 = 2_073_600; // about 120 days
 
+/// Read-only view of the TTL vault contract, used to verify vault ownership
+/// (#1101). Matches `get_vault_owner` in `contracts/ttl_vault`.
+#[contractclient(name = "VaultClient")]
+pub trait VaultInterface {
+    fn get_vault_owner(env: Env, vault_id: u64) -> Option<Address>;
+}
+
 #[contracttype]
 #[derive(Clone)]
 enum DataKey {
@@ -140,6 +147,9 @@ pub struct Claim {
     pub owner: Address,
     pub requested: i128,
     pub paid: i128,
+    /// Part of `requested` not yet paid because the reserve was short. Reserved
+    /// in the coverage's `pending` until collected.
+    pub unpaid: i128,
     pub status: ClaimStatus,
     pub filed_at: u64,
     /// Last timestamp at which the admin may approve or reject this claim.
@@ -221,6 +231,35 @@ impl InsurancePool {
         env.storage()
             .instance()
             .set(&DataKey::PremiumRateBps, &premium_rate_bps);
+        Ok(())
+    }
+
+    /// Admin only. Sets the TTL vault contract used to verify vault ownership.
+    pub fn set_vault_contract(
+        env: Env,
+        admin: Address,
+        vault_contract: Address,
+    ) -> Result<(), InsuranceError> {
+        Self::require_admin(&env, &admin)?;
+        env.storage()
+            .instance()
+            .set(&DataKey::VaultContract, &vault_contract);
+        Ok(())
+    }
+
+    /// Admin only. Sets the maximum total coverage as a multiple of the reserve.
+    pub fn set_capacity_multiple(
+        env: Env,
+        admin: Address,
+        multiple: u32,
+    ) -> Result<(), InsuranceError> {
+        Self::require_admin(&env, &admin)?;
+        if multiple == 0 {
+            return Err(InsuranceError::InvalidCapacityMultiple);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::CapacityMultiple, &multiple);
         Ok(())
     }
 
@@ -375,9 +414,11 @@ impl InsurancePool {
         Self::premium_for(&env, coverage_amount, duration_secs)
     }
 
-    /// Buys coverage for `vault_id` and returns the premium paid. Replaces an
+    /// Buys coverage for `vault_id` and returns the premium paid. The buyer must
+    /// be the vault owner according to the TTL vault contract. Replaces an
     /// earlier coverage for the same vault only if that one has expired and has
-    /// no pending claim.
+    /// no pending claim. Refused if total coverage would exceed
+    /// `reserve * capacity_multiple`.
     pub fn purchase_coverage(
         env: Env,
         owner: Address,
@@ -392,6 +433,9 @@ impl InsurancePool {
         if !(1..=MAX_COVERAGE_DURATION).contains(&duration_secs) {
             return Err(InsuranceError::InvalidDuration);
         }
+        if Self::vault_owner(&env, vault_id)? != owner {
+            return Err(InsuranceError::NotVaultOwner);
+        }
         let now = env.ledger().timestamp();
         if let Some(mut existing) = Self::read_coverage(&env, vault_id) {
             if existing.expires_at > now || existing.pending > 0 {
@@ -403,6 +447,24 @@ impl InsurancePool {
         }
 
         let premium = Self::premium_for(&env, coverage_amount, duration_secs)?;
+
+        // An expired coverage being replaced gives up its remaining capacity.
+        let released = existing.as_ref().map_or(0, |c| c.remaining);
+        let outstanding_after = Self::outstanding(&env)
+            .checked_sub(released)
+            .and_then(|v| v.checked_add(coverage_amount))
+            .ok_or(InsuranceError::InvalidAmount)?;
+        let reserve_after = Self::reserve(&env)
+            .checked_add(premium)
+            .ok_or(InsuranceError::InvalidAmount)?;
+        let cap = reserve_after
+            .checked_mul(i128::from(Self::capacity_multiple(&env)))
+            .ok_or(InsuranceError::InvalidAmount)?;
+        if outstanding_after > cap {
+            return Err(InsuranceError::CapacityExceeded);
+        }
+        Self::set_outstanding(&env, outstanding_after);
+
         if premium > 0 {
             Self::pull_tokens(&env, &owner, premium);
             Self::add_reserve(&env, premium);
@@ -474,6 +536,7 @@ impl InsurancePool {
             owner,
             requested,
             paid: 0,
+            unpaid: 0,
             status: ClaimStatus::Pending,
             filed_at: now,
             decide_by: now.saturating_add(CLAIM_DECISION_WINDOW_SECS),
@@ -530,10 +593,14 @@ impl InsurancePool {
             Self::push_tokens(&env, &claim.owner, payout);
             Self::sub_reserve(&env, payout);
         }
+        let unpaid = claim.requested - payout;
+        // The unpaid part stays reserved in `pending` so new claims cannot take it.
+        coverage.pending += unpaid;
         coverage.remaining -= payout;
         Self::sub_liability(&env, payout);
         claim.paid = payout;
-        claim.status = if payout == claim.requested {
+        claim.unpaid = unpaid;
+        claim.status = if unpaid == 0 {
             ClaimStatus::Paid
         } else {
             ClaimStatus::PartiallyPaid
@@ -647,6 +714,40 @@ impl InsurancePool {
             .checked_add(denominator - 1)
             .ok_or(InsuranceError::InvalidAmount)?;
         Ok(rounded / denominator)
+    }
+
+    fn outstanding(env: &Env) -> i128 {
+        env.storage()
+            .instance()
+            .get(&DataKey::Outstanding)
+            .unwrap_or(0)
+    }
+
+    fn set_outstanding(env: &Env, amount: i128) {
+        env.storage()
+            .instance()
+            .set(&DataKey::Outstanding, &amount);
+    }
+
+    fn capacity_multiple(env: &Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::CapacityMultiple)
+            .unwrap_or(DEFAULT_CAPACITY_MULTIPLE)
+    }
+
+    /// Owner of `vault_id` according to the TTL vault contract (#1101).
+    fn vault_owner(env: &Env, vault_id: u64) -> Result<Address, InsuranceError> {
+        let vault_contract: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::VaultContract)
+            .ok_or(InsuranceError::VaultContractNotSet)?;
+        let client = VaultClient::new(env, &vault_contract);
+        match client.try_get_vault_owner(&vault_id) {
+            Ok(Ok(Some(owner))) => Ok(owner),
+            _ => Err(InsuranceError::VaultNotFound),
+        }
     }
 
     fn token_address(env: &Env) -> Address {

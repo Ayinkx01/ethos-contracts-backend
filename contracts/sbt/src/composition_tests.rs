@@ -13,7 +13,7 @@ fn setup() -> (Env, Address, Address) {
 }
 
 fn mint(client: &SbtContractClient, owner: &Address) -> u64 {
-    client.mint(owner, &String::from_str(client.env(), "token"))
+    client.mint(owner, &String::from_str(&client.env, "token"))
 }
 
 #[test]
@@ -85,7 +85,7 @@ fn set_composition_components_rejects_above_cap() {
         .try_set_composition_components(&root, &components)
         .unwrap_err()
         .unwrap();
-    assert_eq!(err, SbtError::TooManyComponents);
+    assert_eq!(err, SbtError::TooManyComponents.into());
 }
 
 // ---- issue #782: nesting depth cap ----
