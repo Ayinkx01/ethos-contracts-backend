@@ -3,6 +3,15 @@
 # Lint levels (including `clippy::pedantic`) are defined in the root Cargo.toml
 # under `[workspace.lints.clippy]`. This file holds Clippy-specific thresholds
 # and behavioral settings. See CONTRIBUTING.md for the full lint policy.
+#
+# Discarded `Result` policy (see issue #1142):
+#   Non-test backend code must not silently discard a `Result` with `let _ = ...`.
+#   The `let_underscore_must_use` lint is denied at the workspace level (see
+#   `[workspace.lints.rust]` in the root Cargo.toml) so any new `let _ =` on a
+#   `#[must_use]` value (including `Result`) fails CI. If a discarded result is
+#   genuinely safe to ignore, make the intent explicit with `.ok()`, `.unwrap_or_*`,
+#   or an `#[allow(let_underscore_must_use)]` on the specific statement with a
+#   comment explaining why the error cannot matter.
 
 avoid-breaking-exported-api = false
 cognitive-complexity-threshold = 30
