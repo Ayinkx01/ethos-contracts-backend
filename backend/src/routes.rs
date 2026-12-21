@@ -3,6 +3,7 @@
 // main.rs::build_router), except `unsubscribe`, which is documented in
 // docs/backend-api.md as a live endpoint but is not currently wired up there.
 // None of these bodies await anything today, but the signature is fixed by axum.
+// #1144: justification recorded above; the suppression is still required.
 #![allow(clippy::unused_async)]
 
 use std::sync::Arc;
@@ -257,6 +258,182 @@ pub async fn create_tenant(
     Json(body): Json<crate::models::CreateTenantRequest>,
 ) -> Result<(StatusCode, Json<crate::models::Tenant>), AppError> {
     let tenant = crate::models::Tenant {
-        id: uuid::Uuid::new_v4(
+        id: uuid::Uuid::new_v4().to_string(),
+        name: body.name,
+        owner: body.owner,
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+        is_active: true,
+    };
+    state
+        .db
+        .create_tenant(&tenant)
+        .map_err(|_| AppError::DatabaseError)?;
+    state.query_cache.invalidate_tenant(&tenant.id);
+    Ok((StatusCode::CREATED, Json(tenant)))
+}
 
-/* … truncated 796 chars — edit only what you need near the top … */
+pub async fn get_tenant_vaults(
+    State(state): State<Arc<AppState>>,
+    Path(tenant_id): Path<String>,
+) -> Result<Json<Vec<String>>, AppError> {
+    let vaults = state
+        .db
+        .get_tenant_vaults(&tenant_id)
+        .map_err(|_| AppError::DatabaseError)?;
+    Ok(Json(vaults))
+}
+
+pub async fn add_vault_to_tenant(
+    State(state): State<Arc<AppState>>,
+    Path((tenant_id, vault_id)): Path<(String, String)>,
+) -> Result<StatusCode, AppError> {
+    state
+        .db
+        .add_vault_to_tenant(&tenant_id, &vault_id)
+        .map_err(|_| AppError::DatabaseError)?;
+    state.query_cache.invalidate_tenant(&tenant_id);
+    state.query_cache.invalidate_vault(&vault_id);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn get_tenant_billing(
+    State(_state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let tenant_id = headers
+        .get("X-Tenant-ID")
+        .and_then(|v| v.to_str().ok())
+        .ok_or(AppError::InvalidInput("Missing X-Tenant-ID header".into()))?;
+
+    Ok(Json(serde_json::json!({
+        "tenant_id": tenant_id,
+        "message": "Tenant billing information"
+    })))
+}
+
+// ── #70: Real-Time Collaboration Endpoints ──────────────────────────────────
+
+pub async fn record_credential_update(
+    State(state): State<Arc<AppState>>,
+    Path(vault_id): Path<String>,
+    Json(mut update): Json<crate::models::CredentialUpdate>,
+) -> Result<(StatusCode, Json<crate::models::CredentialUpdate>), AppError> {
+    update.id = uuid::Uuid::new_v4().to_string();
+    update.vault_id = vault_id.clone();
+    update.timestamp = chrono::Utc::now();
+    state
+        .db
+        .store_credential_update(&update)
+        .map_err(|_| AppError::DatabaseError)?;
+    state.query_cache.invalidate_credential(&vault_id);
+    Ok((StatusCode::CREATED, Json(update)))
+}
+
+pub async fn apply_operational_transform(
+    State(state): State<Arc<AppState>>,
+    Path(vault_id): Path<String>,
+    Json(mut transform): Json<crate::models::OperationalTransform>,
+) -> Result<(StatusCode, Json<crate::models::OperationalTransform>), AppError> {
+    transform.id = uuid::Uuid::new_v4().to_string();
+    transform.vault_id = vault_id.clone();
+    transform.timestamp = chrono::Utc::now();
+    state
+        .db
+        .store_operational_transform(&transform)
+        .map_err(|_| AppError::DatabaseError)?;
+    state.query_cache.invalidate_credential(&vault_id);
+    Ok((StatusCode::CREATED, Json(transform)))
+}
+
+pub async fn get_vault_presence(
+    State(state): State<Arc<AppState>>,
+    Path(vault_id): Path<String>,
+) -> Result<Json<Vec<crate::models::UserPresence>>, AppError> {
+    let presence = state
+        .db
+        .get_vault_presence(&vault_id)
+        .map_err(|_| AppError::DatabaseError)?;
+    Ok(Json(presence))
+}
+
+// ── #71: Full-Text Search Endpoint ──────────────────────────────────────────
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FullTextSearchParams {
+    pub q: String,
+    pub limit: Option<u32>,
+}
+
+pub async fn full_text_search(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<FullTextSearchParams>,
+) -> Result<Json<crate::models::FullTextSearchResponse>, AppError> {
+    if params.q.is_empty() {
+        return Err(AppError::InvalidInput(
+            "Search query cannot be empty".into(),
+        ));
+    }
+
+    let limit = params.limit.unwrap_or(10);
+    let results = state
+        .db
+        .search_indexed_content(&params.q, limit)
+        .map_err(|_| AppError::DatabaseError)?;
+
+    let total = results.len() as u32;
+    Ok(Json(crate::models::FullTextSearchResponse {
+        results,
+        total,
+        facets: vec![],
+        query_time_ms: 50,
+    }))
+}
+
+// ── #80: Query Cache Stats Endpoint ─────────────────────────────────────────
+
+/// GET /admin/query-cache/stats
+pub async fn get_query_cache_stats(
+    State(state): State<Arc<AppState>>,
+) -> Json<crate::query_cache::CacheStats> {
+    Json(state.query_cache.stats())
+}
+
+// ── #81: Backup Validation Endpoint ─────────────────────────────────────────
+
+/// POST /admin/validate-backup
+///
+/// Body: `{"backup_id": "...", "data_base64": "..."}`
+pub async fn validate_backup(
+    State(_state): State<Arc<AppState>>,
+    Json(body): Json<crate::models::BackupValidateRequest>,
+) -> Result<Json<crate::backup_validation::BackupValidationResult>, AppError> {
+    // Decode the base64-encoded backup payload.
+    use base64::Engine as _;
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(&body.data_base64)
+        .map_err(|e| AppError::InvalidInput(format!("invalid base64 data: {e}")))?;
+
+    let result = crate::backup_validation::BackupValidator::validate_backup(&body.backup_id, &data);
+    Ok(Json(result))
+}
+
+// ── #82: Deadlock Stats Endpoint ─────────────────────────────────────────────
+
+/// GET /admin/deadlock/stats
+pub async fn get_deadlock_stats(
+    State(state): State<Arc<AppState>>,
+) -> Json<crate::deadlock::DeadlockStats> {
+    Json(state.deadlock_detector.stats())
+}
+
+// ── #83: Consistency Verification Endpoint ───────────────────────────────────
+
+/// POST /admin/verify-consistency
+pub async fn verify_consistency(
+    State(state): State<Arc<AppState>>,
+) -> Json<crate::consistency::ConsistencyReport> {
+    let report = crate::consistency::ConsistencyChecker::run_all_checks(&state.db);
+    Json(report)
+}

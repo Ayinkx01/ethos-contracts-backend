@@ -45,11 +45,11 @@ fn test_full_lifecycle_single_beneficiary() {
 
     // 1. Create vault
     let vault_id = client.create_vault(&owner, &beneficiary, &interval, &None);
-    assert_eq!(client.get_vault(&vault_id).balance, 0);
+    assert_eq!(client.get_vault(&vault_id).unwrap().balance, 0);
 
     // 2. Deposit
     client.deposit(&vault_id, &owner, &500_000i128);
-    assert_eq!(client.get_vault(&vault_id).balance, 500_000);
+    assert_eq!(client.get_vault(&vault_id).unwrap().balance, 500_000);
 
     // 3. Multiple check-ins keep vault alive
     env.ledger().with_mut(|l| l.timestamp = interval - 1);
@@ -73,11 +73,11 @@ fn test_full_lifecycle_single_beneficiary() {
         &BytesN::from_array(&env, &[1u8; 32]),
         &0u64,
     );
-    assert!(!client.is_expired(&vault_id));
+    assert!(!client.is_expired(&vault_id).unwrap());
 
     // 4. Miss a check-in → vault expires
     env.ledger().with_mut(|l| l.timestamp += interval + 1);
-    assert!(client.is_expired(&vault_id));
+    assert!(client.is_expired(&vault_id).unwrap());
 
     // 5. Trigger release
     let token_client = token::Client::new(&env, &token_address);
@@ -86,7 +86,7 @@ fn test_full_lifecycle_single_beneficiary() {
 
     // 6. Beneficiary receives exact deposit amount
     assert_eq!(token_client.balance(&beneficiary) - balance_before, 500_000);
-    assert_eq!(client.get_vault(&vault_id).balance, 0);
+    assert_eq!(client.get_vault(&vault_id).unwrap().balance, 0);
 }
 
 /// Full lifecycle with multi-beneficiary BPS split: verify exact per-beneficiary amounts
@@ -120,7 +120,7 @@ fn test_full_lifecycle_multi_beneficiary_bps_split() {
     );
 
     // 3. Verify BPS invariant
-    let stored = client.get_vault(&vault_id).beneficiaries;
+    let stored = client.get_vault(&vault_id).unwrap().beneficiaries;
     assert_eq!(stored.iter().map(|e| e.bps).sum::<u32>(), 10_000);
 
     // 4. Deposit
@@ -135,7 +135,7 @@ fn test_full_lifecycle_multi_beneficiary_bps_split() {
         &0u64,
     );
     env.ledger().with_mut(|l| l.timestamp += interval + 1);
-    assert!(client.is_expired(&vault_id));
+    assert!(client.is_expired(&vault_id).unwrap());
 
     // 6. Release and verify per-beneficiary balances
     let token_client = token::Client::new(&env, &token_address);
@@ -170,7 +170,7 @@ fn test_full_lifecycle_with_hibernation() {
     // 3. Advance past normal interval — must NOT expire during hibernation
     env.ledger().with_mut(|l| l.timestamp += interval + 1);
     assert!(
-        !client.is_expired(&vault_id),
+        !client.is_expired(&vault_id).unwrap(),
         "vault must not expire while hibernating"
     );
 
@@ -180,7 +180,7 @@ fn test_full_lifecycle_with_hibernation() {
     // 5. Advance well past all intervals → vault now expires
     env.ledger()
         .with_mut(|l| l.timestamp += hibernation + interval + 1);
-    assert!(client.is_expired(&vault_id));
+    assert!(client.is_expired(&vault_id).unwrap());
 
     // 6. Release and verify beneficiary receives funds
     let token_client = token::Client::new(&env, &token_address);
@@ -201,11 +201,11 @@ fn test_partial_liquidate_within_limit_succeeds() {
 
     // Liquidate 25% = 250_000
     client.partial_liquidate(&vault_id, &250_000i128, &25u32);
-    assert_eq!(client.get_vault(&vault_id).balance, 750_000);
+    assert_eq!(client.get_vault(&vault_id).unwrap().balance, 750_000);
 
     // Second liquidation at 10% bound against new balance: 75_000
     client.partial_liquidate(&vault_id, &75_000i128, &10u32);
-    assert_eq!(client.get_vault(&vault_id).balance, 675_000);
+    assert_eq!(client.get_vault(&vault_id).unwrap().balance, 675_000);
 }
 
 /// Owner requesting more than the percentage cap is rejected
@@ -224,7 +224,7 @@ fn test_partial_liquidate_exceeds_limit_rejected() {
     assert_eq!(err, ContractError::LiquidationExceedsLimit);
 
     // Balance and TTL untouched on rejected call
-    assert_eq!(client.get_vault(&vault_id).balance, 1_000_000);
+    assert_eq!(client.get_vault(&vault_id).unwrap().balance, 1_000_000);
 }
 
 /// TTL countdown is NOT extended by partial liquidation
@@ -252,7 +252,7 @@ fn test_partial_liquidate_preserves_ttl() {
     );
 
     // Balance was correctly debited.
-    assert_eq!(client.get_vault(&vault_id).balance, 995_000);
+    assert_eq!(client.get_vault(&vault_id).unwrap().balance, 995_000);
 }
 
 /// A regular `check_in` still resets TTL after partial liquidation (no interaction)
@@ -294,5 +294,5 @@ fn test_partial_liquidate_invalid_percentage_rejected() {
     assert_eq!(err_too_large, ContractError::InvalidPercentage);
 
     // Balance unchanged.
-    assert_eq!(client.get_vault(&vault_id).balance, 1_000_000);
+    assert_eq!(client.get_vault(&vault_id).unwrap().balance, 1_000_000);
 }

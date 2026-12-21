@@ -21,6 +21,8 @@ use std::sync::{
 };
 use std::time::Instant;
 
+use crate::clock::Clock;
+
 // ── Failure event ─────────────────────────────────────────────────────────────
 
 /// A single recorded cache failure event.
@@ -112,16 +114,30 @@ pub struct FaultTolerantCache<V: Clone + Send + 'static> {
     /// `true` when healthy, `false` when degraded.
     healthy: AtomicBool,
     pub tracker: Arc<FailureTracker>,
+    /// Injected clock used for time-dependent behaviour (tests advance it
+    /// instead of sleeping).
+    clock: Arc<dyn Clock>,
 }
 
 impl<V: Clone + Send + 'static> FaultTolerantCache<V> {
     /// Create a new fault-tolerant cache with the given failure-event capacity.
     pub fn new(event_capacity: usize) -> Self {
+        Self::with_clock(event_capacity, Arc::new(crate::clock::SystemClock))
+    }
+
+    /// Create a new fault-tolerant cache using an injected clock.
+    pub fn with_clock(event_capacity: usize, clock: Arc<dyn Clock>) -> Self {
         Self {
             store: Mutex::new(Some(std::collections::HashMap::new())),
             healthy: AtomicBool::new(true),
             tracker: Arc::new(FailureTracker::new(event_capacity)),
+            clock,
         }
+    }
+
+    /// Return the current time according to the injected clock.
+    pub fn now(&self) -> Instant {
+        self.clock.now()
     }
 
     // ── Health reporting ──────────────────────────────────────────────────────
@@ -299,6 +315,20 @@ mod tests {
         FaultTolerantCache::new(100)
     }
 
+    fn make_cache_with_clock(clock: Arc<dyn Clock>) -> TestCache {
+        FaultTolerantCache::with_clock(100, clock)
+    }
+
+    #[test]
+    fn test_injected_clock_advances_without_sleeping() {
+        let clock = Arc::new(crate::clock::ManualClock::new());
+        let cache = make_cache_with_clock(clock.clone());
+        let before = cache.now();
+        clock.advance(std::time::Duration::from_secs(5));
+        let after = cache.now();
+        assert_eq!(after.duration_since(before), std::time::Duration::from_secs(5));
+    }
+
     // ── FailureTracker ────────────────────────────────────────────────────────
 
     #[test]
@@ -412,7 +442,8 @@ mod tests {
             CircuitBreaker, CircuitBreakerConfig, CircuitState,
         };
 
-        let breaker = CircuitBreaker::new(
+        let clock = Arc::new(crate::clock::ManualClock::new());
+        let breaker = CircuitBreaker::with_clock(
             "redis-cache",
             CircuitBreakerConfig {
                 failure_threshold: 1,
@@ -420,6 +451,7 @@ mod tests {
                 open_duration: std::time::Duration::from_millis(1),
                 half_open_max_requests: 1,
             },
+            clock.clone(),
         );
 
         let fallback_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -427,6 +459,8 @@ mod tests {
 
         let _ = breaker.call(|| Err::<(), &str>("redis connection dropped"));
         assert_eq!(breaker.state(), CircuitState::Open);
+        // Controlled advance instead of a real sleep.
+        clock.advance(std::time::Duration::from_millis(1));
 
         let result = breaker.call_with_fallback(
             || Err::<&str, &str>("redis connection dropped"),

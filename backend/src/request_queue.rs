@@ -250,13 +250,20 @@ impl Default for RequestQueue {
 }
 
 /// Spawns the background worker task that drains the queue.
+///
+/// The worker is launched through the supervised-spawn helper so that a panic
+/// is logged with the task name, counted in the panic metric, and the worker
+/// is restarted on exit.
 fn spawn_worker(mut receiver: mpsc::Receiver<QueueItem>, metrics: Arc<QueueMetrics>) {
-    tokio::spawn(async move {
-        while let Some(item) = receiver.recv().await {
-            // Simulate the RPC call taking `item.simulated_latency`.
-            tokio::time::sleep(item.simulated_latency).await;
-            metrics.processed_total.fetch_add(1, Ordering::Relaxed);
-            tracing::debug!(id = item.id, "request queue item processed");
+    crate::task_supervisor::spawn_supervised("request_queue_worker", move || {
+        let metrics = Arc::clone(&metrics);
+        async move {
+            while let Some(item) = receiver.recv().await {
+                // Simulate the RPC call taking `item.simulated_latency`.
+                tokio::time::sleep(item.simulated_latency).await;
+                metrics.processed_total.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(id = item.id, "request queue item processed");
+            }
         }
     });
 }

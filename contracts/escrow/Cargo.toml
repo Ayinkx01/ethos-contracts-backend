@@ -14,5 +14,4 @@ crate-type = ["cdylib"]
 soroban-sdk = { version = "29.0.1", features = ["alloc"] }
 
 [dev-dependencies]
-sbt = { path = "../sbt" }
 soroban-sdk = { version = "29.0.1", features = ["testutils"] }

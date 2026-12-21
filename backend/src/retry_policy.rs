@@ -10,6 +10,8 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::clock::Clock;
+
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -113,7 +115,9 @@ impl RetryPolicy {
 /// Computes the delay before attempt number `attempt` (1-indexed) using
 /// exponential backoff capped at `max_delay_ms`, with jitter applied.
 pub fn compute_backoff_delay(policy: &RetryPolicy, attempt: u32) -> Duration {
-    let exp = attempt.saturating_sub(1) as i32;
+    // `attempt` is 1-indexed; the exponent is `attempt - 1`. Clamp to the
+    // range of `i32` so the conversion can never wrap or truncate.
+    let exp = i32::try_from(attempt.saturating_sub(1)).unwrap_or(i32::MAX);
     let raw_ms = (policy.base_delay_ms as f64) * policy.multiplier.powi(exp);
     let capped_ms = raw_ms.min(policy.max_delay_ms as f64).max(0.0);
 
@@ -130,7 +134,10 @@ pub fn compute_backoff_delay(policy: &RetryPolicy, attempt: u32) -> Duration {
         }
     };
 
-    Duration::from_millis(jittered_ms.round() as u64)
+    // `capped_ms` is bounded by `max_delay_ms` (a u64) and non-negative, so
+    // the rounded value always fits in u64; fall back to the cap if not.
+    let millis = u64::try_from(jittered_ms.round() as u128).unwrap_or(policy.max_delay_ms);
+    Duration::from_millis(millis)
 }
 
 /// Whether `status` should trigger a retry under `policy`.
@@ -151,6 +158,21 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, E>>,
 {
+    execute_with_retry_and_clock(policy, &SystemClock, &mut is_retryable, &mut op).await
+}
+
+/// Same as [`execute_with_retry`], but waits between attempts using the
+/// supplied [`Clock`] so tests can advance time without real sleeps.
+pub async fn execute_with_retry_and_clock<F, Fut, T, E>(
+    policy: &RetryPolicy,
+    clock: &dyn Clock,
+    mut is_retryable: impl FnMut(&E) -> bool,
+    mut op: F,
+) -> Result<T, E>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, E>>,
+{
     let mut attempt = 1;
     loop {
         match op().await {
@@ -160,10 +182,20 @@ where
                     return Err(e);
                 }
                 let delay = compute_backoff_delay(policy, attempt);
-                tokio::time::sleep(delay).await;
+                clock.sleep(delay).await;
                 attempt += 1;
             }
         }
+    }
+}
+
+/// Production clock backed by `tokio::time::sleep`.
+struct SystemClock;
+
+#[async_trait::async_trait]
+impl Clock for SystemClock {
+    async fn sleep(&self, duration: Duration) {
+        tokio::time::sleep(duration).await;
     }
 }
 
@@ -326,7 +358,8 @@ mod tests {
         // exceed it. Sampled repeatedly since jitter is randomized.
         let policy = test_policy(JitterMode::Equal);
         for attempt in 1..=6 {
-            let capped_ms = (policy.base_delay_ms as f64 * policy.multiplier.powi(attempt as i32 - 1))
+            let exp = i32::try_from(attempt - 1).expect("attempt fits in i32");
+            let capped_ms = (policy.base_delay_ms as f64 * policy.multiplier.powi(exp))
                 .min(policy.max_delay_ms as f64);
             for _ in 0..50 {
                 let delay_ms = compute_backoff_delay(&policy, attempt).as_millis() as f64;
@@ -414,5 +447,59 @@ mod tests {
         });
         let found = store.find_for_path("/api/vaults/123").unwrap();
         assert_eq!(found.id, "specific");
+    }
+
+    /// Test clock that records requested sleeps and advances a virtual
+    /// instant instead of blocking on wall-clock time.
+    #[derive(Default)]
+    struct MockClock {
+        slept: Mutex<Vec<Duration>>,
+    }
+
+    impl MockClock {
+        fn total_slept(&self) -> Duration {
+            self.slept
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .copied()
+                .sum()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Clock for MockClock {
+        async fn sleep(&self, duration: Duration) {
+            self.slept
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(duration);
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_with_retry_uses_clock_for_backoff() {
+        let policy = test_policy(JitterMode::None);
+        let clock = MockClock::default();
+        let mut attempts = 0u32;
+
+        let result: Result<(), &'static str> =
+            execute_with_retry_and_clock(&policy, &clock, |_| true, || {
+                attempts += 1;
+                let attempt = attempts;
+                async move {
+                    if attempt < 3 {
+                        Err("transient")
+                    } else {
+                        Ok(())
+                    }
+                }
+            })
+            .await;
+
+        assert!(result.is_ok());
+        assert_eq!(attempts, 3);
+        // Two retries: 100ms then 200ms, advanced via the mock clock.
+        assert_eq!(clock.total_slept(), Duration::from_millis(300));
     }
 }

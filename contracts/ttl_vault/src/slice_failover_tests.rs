@@ -575,7 +575,7 @@ fn regression_failover_events_emitted_exactly_once() {
     client.register_backup_slice(&vault_id, &owner, &primary_id, &backup_id, &10u32);
 
     // Record how many events have been emitted so far (by registration).
-    let events_before_activate = env.events().all().len();
+    let events_before_activate = crate::test_event_support::events_all(&env).len();
 
     client.activate_failover(
         &vault_id,
@@ -585,7 +585,7 @@ fn regression_failover_events_emitted_exactly_once() {
         &slice_failover::FailoverReason::ExplicitFailure,
     );
 
-    let all_events = env.events().all();
+    let all_events = crate::test_event_support::events_all(&env);
     // activate_failover must add exactly 2 events: FAILOVER_ACTIVATED + FAILOVER_EVENT
     let activate_events_count = all_events.len() - events_before_activate;
     assert_eq!(
@@ -608,11 +608,11 @@ fn regression_failover_events_emitted_exactly_once() {
         "FAILOVER_ACTIVATED_TOPIC must be emitted by activate_failover"
     );
 
-    let events_before_revert = env.events().all().len();
+    let events_before_revert = crate::test_event_support::events_all(&env).len();
 
     client.revert_failover(&vault_id, &owner, &primary_id, &backup_id);
 
-    let all_events_after_revert = env.events().all();
+    let all_events_after_revert = crate::test_event_support::events_all(&env);
     let revert_events_count = all_events_after_revert.len() - events_before_revert;
     assert_eq!(
         revert_events_count, 2,
