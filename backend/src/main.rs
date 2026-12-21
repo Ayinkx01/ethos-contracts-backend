@@ -154,6 +154,7 @@ mod http_duration_metrics_tests {
             .oneshot(
                 Request::builder()
                     .uri("/metrics")
+                    .header("authorization", "Bearer test-metrics-token")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -175,18 +176,37 @@ mod http_duration_metrics_tests {
     }
 }
 
-fn build_cors_layer() -> CorsLayer {
+/// Parse a comma-separated `ALLOWED_ORIGINS` value into CORS origins (#1126).
+///
+/// Every non-empty entry must parse as a valid `HeaderValue`; a malformed
+/// entry returns an error instead of being silently dropped.
+fn parse_allowed_origins(raw: &str) -> Result<Vec<HeaderValue>, String> {
+    let mut origins = Vec::new();
+    for entry in raw.split(',') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let value: HeaderValue = trimmed
+            .parse()
+            .map_err(|err| format!("invalid ALLOWED_ORIGINS entry {trimmed:?}: {err}"))?;
+        origins.push(value);
+    }
+    Ok(origins)
+}
+
+fn build_cors_layer() -> Result<CorsLayer, String> {
     let allowed_origins = std::env::var("ALLOWED_ORIGINS").unwrap_or_default();
     if allowed_origins.is_empty() {
-        return CorsLayer::new();
+        return Ok(CorsLayer::new());
     }
 
-    let origins: Vec<HeaderValue> = allowed_origins
-        .split(',')
-        .filter_map(|s| s.trim().parse().ok())
-        .collect();
+    let origins = parse_allowed_origins(&allowed_origins)?;
+    for origin in &origins {
+        tracing::info!(origin = ?origin, "accepted CORS origin");
+    }
 
-    CorsLayer::new()
+    Ok(CorsLayer::new()
         .allow_origin(origins)
         .allow_methods([
             Method::GET,
@@ -195,7 +215,7 @@ fn build_cors_layer() -> CorsLayer {
             Method::DELETE,
             Method::OPTIONS,
         ])
-        .allow_headers(tower_http::cors::Any)
+        .allow_headers(tower_http::cors::Any))
 }
 
 /// Records every HTTP request's duration into the
@@ -272,6 +292,70 @@ async fn metrics_handler(State(state): State<AppState>) -> String {
     out
 }
 
+/// Token required to scrape `/metrics` (#1134).
+///
+/// Configured via `METRICS_AUTH_TOKEN`. When unset, `/metrics` is disabled
+/// (all scrapes are rejected) so metrics are never exposed unauthenticated.
+fn metrics_auth_token() -> Option<String> {
+    std::env::var("METRICS_AUTH_TOKEN")
+        .ok()
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty())
+}
+
+/// Middleware guarding `/metrics` with a bearer token (#1134).
+///
+/// Accepts `Authorization: Bearer <token>` or `X-Metrics-Token: <token>`.
+/// Rejects unauthenticated scrapes with `401 Unauthorized`.
+async fn metrics_auth_middleware(request: Request<Body>, next: Next) -> Response {
+    let Some(expected) = metrics_auth_token() else {
+        return Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .body(Body::from("metrics endpoint is not configured\n"))
+            .unwrap();
+    };
+
+    let provided = request
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(|token| token.trim().to_string())
+        .or_else(|| {
+            request
+                .headers()
+                .get("x-metrics-token")
+                .and_then(|value| value.to_str().ok())
+                .map(|token| token.trim().to_string())
+        });
+
+    let authorized = provided
+        .as_deref()
+        .is_some_and(|token| constant_time_eq(token.as_bytes(), expected.as_bytes()));
+
+    if !authorized {
+        return Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .header(axum::http::header::WWW_AUTHENTICATE, "Bearer")
+            .body(Body::from("unauthorized\n"))
+            .unwrap();
+    }
+
+    next.run(request).await
+}
+
+/// Constant-time byte comparison to avoid leaking the metrics token via timing.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 async fn consensus_health_handler(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
@@ -292,6 +376,7 @@ async fn consensus_health_handler(
     }
 }
 
+// `async` is required by axum's `Handler` trait even though this handler never awaits.
 #[allow(clippy::unused_async)]
 async fn assetlinks_handler() -> (
     [(axum::http::header::HeaderName, &'static str); 1],
@@ -348,7 +433,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/health", get(health_handler))
         .route("/health/consensus", get(consensus_health_handler))
         .route("/ready", get(ready_handler))
-        .route("/metrics", get(metrics_handler))
+        // ── Metrics (#1134) ─────────────────────────────────────────────────
+        // Protected by bearer-token auth; unauthenticated scrapes get 401.
+        .merge(
+            Router::new()
+                .route("/metrics", get(metrics_handler))
+                .layer(axum::middleware::from_fn(metrics_auth_middleware)),
+        )
         .route("/auth/revoke", post(revoke_token))
         .route(
             "/api/notifications/register",
@@ -537,7 +628,10 @@ pub fn build_router(state: AppState) -> Router {
         // Feeds `ethos_protocol_http_request_duration_seconds` used by the
         // EthosHighApiLatencyP99 alert and the latency dashboards.
         .layer(axum::middleware::from_fn(http_duration_middleware))
-        .layer(build_cors_layer())
+        .layer(build_cors_layer().unwrap_or_else(|err| {
+            tracing::error!("{err}");
+            std::process::exit(1);
+        }))
         .with_state(state)
 }
 
@@ -724,9 +818,15 @@ async fn main() {
     );
 
     let scheduler_db = Arc::clone(&db);
-    tokio::spawn(async move {
-        scheduler::run(scheduler_db).await;
-    });
+    ethos_protocol_backend::task_supervisor::spawn_supervised(
+        "scheduler",
+        move || {
+            let scheduler_db = Arc::clone(&scheduler_db);
+            async move {
+                scheduler::run(scheduler_db).await;
+            }
+        },
+    );
 
     let vault_store = create_vault_store();
     let event_store = create_event_store();
@@ -750,9 +850,17 @@ async fn main() {
 
     let scaling_metrics = Arc::clone(&metrics);
     let scaling_scaler = Arc::clone(&scaler);
-    tokio::spawn(async move {
-        predictive_scaling::run(scaling_scaler, scaling_metrics, Duration::from_secs(300)).await;
-    });
+    ethos_protocol_backend::task_supervisor::spawn_supervised(
+        "predictive_scaling",
+        move || {
+            let scaling_metrics = Arc::clone(&scaling_metrics);
+            let scaling_scaler = Arc::clone(&scaling_scaler);
+            async move {
+                predictive_scaling::run(scaling_scaler, scaling_metrics, Duration::from_secs(300))
+                    .await;
+            }
+        },
+    );
 
     let degradation_state = Arc::new(DegradationState::new(Arc::clone(&db)));
 
@@ -933,6 +1041,22 @@ async fn main() {
         .with_state(webauthn_state);
 
     // ── Issue #590: Alert Rules for Critical Events ───────────────────────────
+    // #1123/#1124/#1125: build the shared timeout-bounded HTTP client, the
+    // runtime-owned delivery channel and the dead-letter state once at startup.
+    let alert_http_client = ethos_protocol_backend::alert_rules::build_alert_http_client();
+    let (alert_delivery_tx, alert_delivery_rx) =
+        ethos_protocol_backend::alert_rules::alert_delivery_channel();
+    let alert_dlq = Arc::new(ethos_protocol_backend::alert_rules::AlertDeadLetterStore::new());
+    ethos_protocol_backend::alert_rules::install_alert_delivery_runtime(
+        Arc::clone(&alert_http_client),
+        alert_delivery_tx,
+        Arc::clone(&alert_dlq),
+    );
+    tokio::spawn(ethos_protocol_backend::alert_rules::run_alert_delivery_worker(
+        alert_delivery_rx,
+        Arc::clone(&alert_http_client),
+        Arc::clone(&alert_dlq),
+    ));
     let alert_rules_state = Arc::new(AlertRulesState::new());
     // Built but not mounted yet (see the `.merge` list below); the explicit
     // type keeps the unmounted router compiling.
@@ -1083,6 +1207,27 @@ async fn main() {
 }
 
 #[cfg(test)]
+mod cors_origin_tests {
+    use super::*;
+
+    #[test]
+    fn malformed_allowed_origin_returns_error() {
+        let result = parse_allowed_origins("https://good.example.com,not a valid origin");
+        assert!(
+            result.is_err(),
+            "expected malformed origin to be rejected, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn valid_allowed_origins_are_parsed() {
+        let origins = parse_allowed_origins("https://a.example.com, https://b.example.com")
+            .expect("valid origins should parse");
+        assert_eq!(origins.len(), 2);
+    }
+}
+
+#[cfg(test)]
 mod playground_route_tests {
     use super::*;
     use axum::body::to_bytes;
@@ -1106,6 +1251,43 @@ mod playground_route_tests {
         let html = std::str::from_utf8(&body).unwrap();
         assert!(html.contains("Ethos-Protocol"));
         assert!(html.contains("Release Simulator"));
+    }
+
+    #[tokio::test]
+    async fn metrics_rejects_unauthenticated_scrape() {
+        let state = AppState::for_tests();
+        let app = build_router(state);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn metrics_rejects_wrong_token() {
+        let state = AppState::for_tests();
+        let app = build_router(state);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .header("authorization", "Bearer definitely-wrong")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

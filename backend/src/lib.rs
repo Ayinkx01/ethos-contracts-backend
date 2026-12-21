@@ -1,3 +1,11 @@
+// Money and time modules must not silently truncate or wrap numeric casts.
+// See issue #1143.
+#![deny(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap
+)]
+
 pub mod acl;
 pub mod alert_rules;
 pub mod automated_rollback;
@@ -110,6 +118,10 @@ pub mod webauthn_config;
 pub mod webhook;
 pub mod websocket;
 
+// Workspace lint policy: new discarded `Result` values are flagged by
+// `clippy::let_underscore_must_use` (see workspace lints / clippy.toml).
+// Existing intentional discards must carry an explicit justification comment
+// or be converted to `.ok()` / explicit handling.
 pub mod api_versioning;
 pub mod batch;
 pub mod cache_invalidation;

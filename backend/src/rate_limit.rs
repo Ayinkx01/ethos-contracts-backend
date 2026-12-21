@@ -16,8 +16,10 @@
 /// - Returns `Err(RateLimitError::TooManyRequests { .. })` if the quota is
 ///   exhausted for the current window.
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use crate::clock::{Clock, SystemClock};
 
 // ── User tier ─────────────────────────────────────────────────────────────────
 
@@ -120,33 +122,35 @@ struct QuotaEntry {
 }
 
 impl QuotaEntry {
-    fn new(window_duration: Duration) -> Self {
+    fn new(window_duration: Duration, now: Instant) -> Self {
         Self {
             count: 0,
-            window_start: Instant::now(),
+            window_start: now,
             window_duration,
         }
     }
 
     /// Reset or update the entry for a new window if the previous one expired.
-    fn maybe_reset(&mut self, window_duration: Duration) {
-        if self.is_expired() {
+    fn maybe_reset(&mut self, window_duration: Duration, now: Instant) {
+        if self.is_expired(now) {
             self.count = 0;
-            self.window_start = Instant::now();
+            self.window_start = now;
             self.window_duration = window_duration;
         }
     }
 
-    fn is_expired(&self) -> bool {
-        self.window_start.elapsed() >= self.window_duration
+    fn is_expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.window_start) >= self.window_duration
     }
 
     /// Seconds until the current window resets.
-    fn seconds_until_reset(&self) -> u64 {
-        let elapsed = self.window_start.elapsed();
+    fn seconds_until_reset(&self, now: Instant) -> u64 {
+        let elapsed = now.saturating_duration_since(self.window_start);
         if elapsed >= self.window_duration {
             0
         } else {
+            // `as_secs` is lossless (u64 seconds); `max(1)` keeps the value
+            // non-zero so `Retry-After` is never 0.
             (self.window_duration - elapsed).as_secs().max(1)
         }
     }
@@ -237,15 +241,23 @@ pub struct RateLimiter {
     default_limit: TierLimit,
     /// Quota table: `"{user_id}:{endpoint}"` → `QuotaEntry`.
     quotas: Mutex<HashMap<String, QuotaEntry>>,
+    /// Time source used for window bookkeeping (injectable for tests, #1146).
+    clock: Arc<dyn Clock>,
 }
 
 impl RateLimiter {
     /// Create a new limiter with the given global default tier limit.
     pub fn new(default_limit: TierLimit) -> Self {
+        Self::with_clock(default_limit, Arc::new(SystemClock))
+    }
+
+    /// Create a new limiter backed by an explicit clock (#1146).
+    pub fn with_clock(default_limit: TierLimit, clock: Arc<dyn Clock>) -> Self {
         Self {
             endpoints: HashMap::new(),
             default_limit,
             quotas: Mutex::new(HashMap::new()),
+            clock,
         }
     }
 
@@ -332,26 +344,27 @@ impl RateLimiter {
     ) -> Result<QuotaStatus, RateLimitError> {
         let quota_key = format!("{user_id}:{endpoint}");
 
+        let now = self.clock.now();
         let mut quotas = self.quotas.lock().unwrap_or_else(|p| p.into_inner());
-        quotas.retain(|_, entry| !entry.is_expired());
+        quotas.retain(|_, entry| !entry.is_expired(now));
         let entry = quotas
             .entry(quota_key)
-            .or_insert_with(|| QuotaEntry::new(limit.window));
+            .or_insert_with(|| QuotaEntry::new(limit.window, now));
 
         // Reset the window if it has expired.
-        entry.maybe_reset(limit.window);
+        entry.maybe_reset(limit.window, now);
 
         if entry.count >= limit.max_requests {
             return Err(RateLimitError::TooManyRequests {
                 used: entry.count,
                 limit: limit.max_requests,
-                reset_in_secs: entry.seconds_until_reset(),
+                reset_in_secs: entry.seconds_until_reset(now),
             });
         }
 
         entry.count += 1;
         let used = entry.count;
-        let reset_in_secs = entry.seconds_until_reset();
+        let reset_in_secs = entry.seconds_until_reset(now);
 
         Ok(QuotaStatus {
             used,
@@ -374,16 +387,17 @@ impl RateLimiter {
         let limit = self.resolve_limit(endpoint, tier)?;
         let quota_key = format!("{user_id}:{endpoint}");
 
+        let now = self.clock.now();
         let mut quotas = self.quotas.lock().unwrap_or_else(|p| p.into_inner());
-        quotas.retain(|_, entry| !entry.is_expired());
+        quotas.retain(|_, entry| !entry.is_expired(now));
         match quotas.get_mut(&quota_key) {
             Some(entry) => {
-                entry.maybe_reset(limit.window);
+                entry.maybe_reset(limit.window, now);
                 Ok(Some(QuotaStatus {
                     used: entry.count,
                     limit: limit.max_requests,
                     remaining: limit.max_requests.saturating_sub(entry.count),
-                    reset_in_secs: entry.seconds_until_reset(),
+                    reset_in_secs: entry.seconds_until_reset(now),
                 }))
             }
             None => Ok(None),
@@ -404,15 +418,14 @@ impl RateLimiter {
 
     /// Return the number of active quota entries.
     pub fn active_quota_count(&self) -> usize {
+        let now = self.clock.now();
         let mut quotas = self.quotas.lock().unwrap_or_else(|p| p.into_inner());
-        quotas.retain(|_, entry| !entry.is_expired());
+        quotas.retain(|_, entry| !entry.is_expired(now));
         quotas.len()
     }
 }
 
 // ── Axum enforcement middleware (#348) ───────────────────────────────────────
-
-use std::sync::Arc;
 
 use axum::{
     extract::{Request, State},
@@ -508,6 +521,8 @@ pub async fn enforce_rate_limit(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    use crate::clock::FakeClock;
 
     const ENDPOINT: &str = "POST /api/vaults";
 
@@ -768,16 +783,20 @@ mod tests {
 
     #[test]
     fn test_expired_quotas_are_removed_when_new_keys_are_seen() {
-        let limiter = make_limiter(100, 60);
+        let clock = Arc::new(FakeClock::new());
+        let mut limiter = RateLimiter::with_clock(
+            TierLimit::new(100, Duration::from_secs(60)),
+            clock.clone(),
+        );
+        let mut cfg = EndpointConfig::new();
+        cfg.set_tier_limit(UserTier::Free, TierLimit::new(3, Duration::from_secs(60)));
+        limiter.register_endpoint(ENDPOINT, cfg);
+
         limiter
             .check_and_record("rotated-key-1", UserTier::Free, ENDPOINT)
             .expect("check_and_record should succeed");
 
-        {
-            let mut quotas = limiter.quotas.lock().expect("lock should not be poisoned");
-            let entry = quotas.values_mut().next().expect("next() should return a value");
-            entry.window_start = Instant::now() - entry.window_duration;
-        }
+        clock.advance(Duration::from_secs(60));
 
         limiter
             .check_and_record("rotated-key-2", UserTier::Free, ENDPOINT)
@@ -794,9 +813,10 @@ mod tests {
 
     #[test]
     fn test_quota_resets_after_window_expires() {
-        // Use a very short window so we can observe the reset.
+        // Controlled clock: no wall-clock sleep needed (#1146).
+        let clock = Arc::new(FakeClock::new());
         let default = TierLimit::new(100, Duration::from_secs(60));
-        let mut limiter = RateLimiter::new(default);
+        let mut limiter = RateLimiter::with_clock(default, clock.clone());
         let mut cfg = EndpointConfig::new();
         cfg.set_tier_limit(UserTier::Free, TierLimit::new(2, Duration::from_millis(50)));
         limiter.register_endpoint(ENDPOINT, cfg);
@@ -812,8 +832,8 @@ mod tests {
             .check_and_record("user1", UserTier::Free, ENDPOINT)
             .is_err());
 
-        // Wait for the window to expire.
-        std::thread::sleep(Duration::from_millis(100));
+        // Advance the fake clock past the window instead of sleeping.
+        clock.advance(Duration::from_millis(100));
 
         // Should be allowed again.
         assert!(limiter
@@ -1131,8 +1151,10 @@ mod tests {
     fn test_cost_overflow_prevention() {
         let limiter = make_limiter(100, 60);
 
-        // Very large number of requests should not cause overflow
-        for _ in 0..u32::MAX as usize / 1000 {
+        // Very large number of requests should not cause overflow.
+        // `u32::MAX` is widened losslessly into `u64` (#1143).
+        let iterations = u64::from(u32::MAX) / 1000;
+        for _ in 0..iterations {
             if limiter
                 .check_and_record("user1", UserTier::Admin, ENDPOINT)
                 .is_err()

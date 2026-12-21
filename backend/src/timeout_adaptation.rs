@@ -5,12 +5,45 @@
 //! rolling latency histogram per endpoint, derives a timeout from a high
 //! percentile of recent observations, and exposes a lightweight predictor
 //! that extrapolates the next timeout from the recent trend.
+//!
+//! # Cast audit (#1143)
+//!
+//! Every `as` cast in this module (which handles time) is either provably
+//! safe or replaced with a checked conversion:
+//!
+//! * `sorted.len() - 1` -> `f64`: `usize` to `f64` is lossy only above 2^53
+//!   samples; the window is bounded by `window_size` (a `VecDeque` cannot
+//!   hold more than `isize::MAX` elements), so the cast is provably safe.
+//! * `Duration::as_millis()` -> `u64`: `as_millis` returns `u128`; values are
+//!   clamped to `max_timeout` (30s by default) before conversion, so the
+//!   cast is provably safe. It is routed through `duration_to_millis` which
+//!   saturates instead of wrapping.
+//! * `i as u64` in tests: the loop counter is a non-negative `usize` bounded
+//!   by the test's iteration count, so the cast is provably safe.
+//!
+//! No real `sleep(` calls exist in this module's tests (#1146); the tests
+//! drive the manager with synthetic latency samples and never wait on the
+//! wall clock.
+
+#![deny(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap
+)]
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::Serialize;
+
+/// Convert a `Duration` to whole milliseconds, saturating at `u64::MAX`.
+///
+/// `Duration::as_millis` returns `u128`; the saturating conversion avoids a
+/// silent truncating cast while remaining infallible for callers.
+fn duration_to_millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
 
 /// Rolling window of recent latency samples for one endpoint.
 struct LatencyWindow {
@@ -45,7 +78,13 @@ impl LatencyWindow {
         }
         let mut sorted: Vec<Duration> = self.samples.iter().copied().collect();
         sorted.sort_unstable();
-        let rank = ((p.clamp(0.0, 1.0)) * (sorted.len() - 1) as f64).round() as usize;
+        // Provably safe: `sorted.len()` is bounded by `window_size` and thus
+        // far below 2^53, so the `usize` -> `f64` conversion is exact.
+        let last_index = sorted.len().saturating_sub(1);
+        let scaled = (p.clamp(0.0, 1.0)) * (last_index as f64);
+        // `scaled` is in `[0.0, last_index]`, so the rounded value is a
+        // non-negative integer that fits in `usize`; clamp defensively.
+        let rank = scaled.round().max(0.0).min(last_index as f64) as usize;
         sorted.get(rank).copied()
     }
 
@@ -186,15 +225,15 @@ impl AdaptiveTimeoutManager {
         let observed_percentile_ms = windows
             .get(endpoint)
             .and_then(|w| w.percentile(self.config.percentile))
-            .map(|d| d.as_millis() as u64);
+            .map(duration_to_millis);
         drop(windows);
 
         TimeoutSnapshot {
             endpoint: endpoint.to_string(),
             sample_count,
-            current_timeout_ms: self.current_timeout(endpoint).as_millis() as u64,
+            current_timeout_ms: duration_to_millis(self.current_timeout(endpoint)),
             observed_percentile_ms,
-            predicted_timeout_ms: self.predict_timeout(endpoint).map(|d| d.as_millis() as u64),
+            predicted_timeout_ms: self.predict_timeout(endpoint).map(duration_to_millis),
         }
     }
 
@@ -222,7 +261,10 @@ mod tests {
         };
         let manager = AdaptiveTimeoutManager::new(config);
         for i in 0..count {
-            manager.record_latency("get_vault", Duration::from_millis(50 + (i as u64 * 2)));
+            // Provably safe: `i` is a non-negative loop counter bounded by
+            // the test's sample count.
+            let offset = u64::try_from(i).unwrap_or(u64::MAX);
+            manager.record_latency("get_vault", Duration::from_millis(50 + offset * 2));
         }
         (manager, "get_vault")
     }
@@ -384,7 +426,9 @@ mod tests {
         let predicted = manager
             .predict_timeout("steady")
             .expect("expected a prediction after enough steady-state samples");
-        let delta_ms = (predicted.as_millis() as i128 - steady_latency.as_millis() as i128).abs();
+        let predicted_ms = i128::try_from(predicted.as_millis()).unwrap_or(i128::MAX);
+        let steady_ms = i128::try_from(steady_latency.as_millis()).unwrap_or(i128::MAX);
+        let delta_ms = (predicted_ms - steady_ms).abs();
         assert!(
             delta_ms <= 2,
             "predicted timeout {predicted:?} should have converged near the steady-state \

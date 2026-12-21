@@ -7,7 +7,7 @@ mint/holder model it implements four features tracked as issues #48-#51.
 
 ## Core Model
 
-- `initialize(env, admin)` — sets the issuer authority.
+- `__constructor(env, admin)` — sets the issuer authority as part of deployment. There is no separate `initialize` call; see [Initialisation order](deployment-guide.md#4-initialisation-order-sbt-zk-verifier-and-insurance-pool).
 - `mint_sbt(env, owner, metadata) -> u64` — admin-only issuance, returns `sbt_id`.
 - `get_holder`, `get_metadata`, `get_schema_version` — read accessors.
 
@@ -79,10 +79,15 @@ applied. Adding a new schema version is a matter of bumping
 Lost SBTs (lost keys, lost devices) can't otherwise be recovered since
 there's no transfer function.
 
-- `generate_sbt_recovery_codes(env, sbt_id) -> Vec<BytesN<32>>` — owner-only,
-  generates a fresh batch of one-time codes and returns the plaintext values
-  once. Only `sha256(code)` is persisted; regenerating replaces (and thus
-  invalidates) any previously issued, unused codes.
+- `commit_sbt_recovery_codes(env, sbt_id, commitments)` — owner-only. The owner
+  generates `RECOVERY_CODE_COUNT` (5) codes off-chain from a cryptographically
+  secure source and submits only their `sha256(code)` hashes. The contract
+  requires exactly 5 distinct hashes, rejects a hash already committed to any
+  SBT, and rejects a hash that was spent for recovery. Committing replaces any
+  unused codes from an earlier call. The contract never receives or returns a
+  plaintext code. See
+  [the threat assessment](sbt-recovery-code-threat-assessment.md) for why the
+  earlier on-chain generation was replaced.
 - `recover_sbt_with_recovery_code(env, sbt_id, recovery_code, new_holder) ->
   bool` — hashes the submitted code, checks it against the stored, unused
   hashes, and on a match reassigns the SBT's holder to `new_holder` and
@@ -97,17 +102,16 @@ there's no transfer function.
   `RecoveryRateLimited` rather than silently failing, so brute-forcing a
   code is bounded.
 
-**Known limitation**: recovery codes are generated with `env.prng()`, which
-the Soroban SDK documents as unsuitable for secrets in low-risk-tolerance
-applications. This is acceptable for the current scope but should be
-revisited (e.g. an off-chain-generated, on-chain-committed scheme) before
-using this contract to guard high-value identities.
+**Owner responsibility**: the contract cannot check how random a committed
+code is. Codes must come from a CSPRNG and be stored offline by the owner.
+A guessable code is a guessable recovery credential; the rate limit above only
+bounds guessing.
 
 ## Error Codes
 
 | Code | Name | Description |
 |------|------|--------------|
-| 1 | AlreadyInitialized | Contract already initialized |
+| 1 | AlreadyInitialized | Not returned since the admin moved to the deploy-time constructor; code kept for stability |
 | 2 | NotInitialized | Contract not yet initialized |
 | 3 | NotAttestor | Caller is not a registered identity attestor |
 | 4 | SbtNotFound | No SBT exists with the given id |

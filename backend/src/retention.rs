@@ -21,6 +21,11 @@
 //! and adding a mapping in `TABLE_MAP` below.
 
 #![allow(clippy::unused_async)]
+#![deny(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap
+)]
 
 use std::sync::Arc;
 
@@ -260,7 +265,15 @@ pub async fn add_exception(
     let now = Utc::now();
     let expires_at = body
         .expires_in_seconds
-        .map(|secs| now + chrono::Duration::seconds(secs as i64));
+        .map(|secs| {
+            let secs = i64::try_from(secs).map_err(|_| {
+                AppError::InvalidInput(format!(
+                    "expires_in_seconds {secs} is out of range for a timestamp"
+                ))
+            })?;
+            Ok::<_, AppError>(now + chrono::Duration::seconds(secs))
+        })
+        .transpose()?;
 
     let exc = RetentionException {
         id: 0, // auto-assigned by SQLite
