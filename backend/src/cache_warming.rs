@@ -243,7 +243,9 @@ impl CacheWarmer {
 
                 // Calculate confidence.
                 let confidence = pattern.prediction_confidence();
-                if confidence < MIN_PREFETCH_CONFIDENCE {
+                // Filter out NaN confidences so they can never reach the sort
+                // (and so they never trigger a prefetch).
+                if !confidence.is_finite() || confidence < MIN_PREFETCH_CONFIDENCE {
                     return None;
                 }
 
@@ -251,8 +253,9 @@ impl CacheWarmer {
             })
             .collect();
 
-        // Sort by confidence (highest first).
-        candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        // Sort by confidence (highest first). `total_cmp` is a total order and
+        // never panics, even if a NaN somehow slips through.
+        candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
 
         // Take top candidates up to batch limit.
         candidates
@@ -491,6 +494,41 @@ mod tests {
         assert_eq!(result.failed_count, 1);
         assert_eq!(result.skipped_count, 2);
         assert_eq!(result.vault_ids.len(), 2);
+    }
+
+    #[test]
+    fn test_predict_prefetch_targets_handles_nan_confidence() {
+        let warmer = CacheWarmer::new();
+
+        // Insert a pattern whose confidence is NaN (e.g. via a NaN avg_interval)
+        // alongside a normal, high-confidence pattern.
+        {
+            let mut patterns = warmer.patterns.lock().unwrap_or_else(|p| p.into_inner());
+
+            let mut nan_pattern = VaultAccessPattern::new();
+            let now = Instant::now();
+            for i in 0..5 {
+                nan_pattern.record_access(now + Duration::from_secs(i * 60));
+            }
+            nan_pattern.avg_interval = Some(f64::NAN);
+            assert!(nan_pattern.prediction_confidence().is_nan());
+            patterns.insert("nan_vault".to_string(), nan_pattern);
+
+            let mut good_pattern = VaultAccessPattern::new();
+            for i in 0..5 {
+                good_pattern.record_access(now + Duration::from_secs(i * 60));
+            }
+            patterns.insert("good_vault".to_string(), good_pattern);
+        }
+
+        // Must not panic, and the NaN candidate must be excluded.
+        let targets = warmer.predict_prefetch_targets();
+        assert!(!targets.contains(&"nan_vault".to_string()));
+        assert!(targets.contains(&"good_vault".to_string()));
+
+        // Deterministic ordering across repeated calls.
+        let targets_again = warmer.predict_prefetch_targets();
+        assert_eq!(targets, targets_again);
     }
 
     #[tokio::test]
