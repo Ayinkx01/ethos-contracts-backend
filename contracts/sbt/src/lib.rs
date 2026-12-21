@@ -3,6 +3,8 @@
 #[cfg(test)]
 mod atomic_release_tests;
 #[cfg(test)]
+mod escrow_proof_tests;
+#[cfg(test)]
 mod recovery_tests;
 // Disabled: these modules target APIs that no longer exist on the contract
 // (`mint_sbt`, `transfer_sbt`, `create_event_sbt`, chain of custody) and use
@@ -48,7 +50,7 @@ const RECOVERY_CODES_GENERATED_TOPIC: soroban_sdk::Symbol = symbol_short!("rc_ge
 const RECOVERY_SUCCEEDED_TOPIC: soroban_sdk::Symbol = symbol_short!("rc_ok");
 const RECOVERY_RATE_LIMITED_TOPIC: soroban_sdk::Symbol = symbol_short!("rc_rl");
 
-/// Number of one-time recovery codes issued per `generate_sbt_recovery_codes` call.
+/// Number of one-time recovery codes an owner commits per `commit_sbt_recovery_codes` call.
 pub const RECOVERY_CODE_COUNT: u32 = 5;
 /// Recovery attempts allowed per `RECOVERY_ATTEMPT_WINDOW_SECONDS` window, per SBT.
 pub const RECOVERY_MAX_ATTEMPTS: u32 = 5;
@@ -69,6 +71,11 @@ pub const MAX_COMPOSITION_DEPTH: u32 = 8;
 /// Maximum number of credentials accepted per `atomic_release_credentials` call
 /// (issue #781). Keeps the batch within per-transaction compute budget.
 pub const MAX_CREDENTIAL_BATCH: u32 = 50;
+
+/// Length in bytes of an escrow commitment: a SHA-256 digest (issue #1094).
+pub const ESCROW_COMMITMENT_LEN: u32 = 32;
+/// Maximum length of an escrow release proof, in bytes (issue #1094).
+pub const MAX_ESCROW_PROOF_LEN: u32 = 256;
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -136,8 +143,18 @@ pub enum SbtError {
     TooManyComponents = 30,
     /// The composition graph exceeds the maximum nesting depth (issue #782).
     CompositionTooDeep = 31,
-    /// Component ids would form a cycle or point back at the composed SBT.
+    /// A composition component list references the SBT itself or forms a cycle.
     InvalidCompositionGraph = 32,
+    /// The SBT is held in an active (unreleased) escrow and cannot change holder.
+    EscrowActive = 33,
+    /// The escrow agent cannot be the SBT owner; self-escrow is rejected.
+    SelfEscrowAgent = 34,
+    /// A commitment set must contain exactly `RECOVERY_CODE_COUNT` hashes.
+    InvalidRecoveryCodeCount = 35,
+    /// The same recovery code hash appears twice in one commitment set.
+    DuplicateRecoveryCode = 36,
+    /// This recovery code hash is already committed to, or was used by, an SBT.
+    RecoveryCodeInUse = 37,
 }
 
 /// Storage key discriminants. All per-token state is keyed by `sbt_id`.
@@ -167,6 +184,9 @@ pub enum DataKey {
     EscrowHistory(u64),
     /// sbt_id -> unused, hashed recovery codes (issue #51).
     RecoveryCodes(u64),
+    /// recovery code hash -> sbt_id that committed it. Kept after the code is
+    /// used, so a spent code cannot be committed again.
+    RecoveryCodeOwner(BytesN<32>),
     /// sbt_id -> recovery attempt rate-limit state (issue #51).
     RecoveryAttempts(u64),
 }
@@ -312,11 +332,13 @@ pub struct SbtContract;
 impl SbtContract {
     // ---- admin/lifecycle ----
 
-    pub fn initialize(env: Env, admin: Address) {
-        if env.storage().instance().has(&DataKey::Admin) {
-            panic_with_error!(&env, SbtError::AlreadyInitialized);
-        }
-        admin.require_auth();
+    /// Constructor: sets the admin as part of the deployment transaction.
+    ///
+    /// Soroban runs this exactly once, atomically with contract creation
+    /// (`stellar contract deploy ... -- --admin <ADDRESS>`). There is no
+    /// separate `initialize` call that another account could win by calling
+    /// first, so the admin is always the address the deployer passed in.
+    pub fn __constructor(env: Env, admin: Address) {
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::NextTokenId, &0u64);
     }
@@ -495,7 +517,7 @@ impl SbtContract {
             let history_entry = OwnershipHistoryEntry {
                 sbt_id,
                 holder: holder.clone(),
-                fraction,
+                fraction: fraction,
                 action: OwnershipAction::Created,
                 at: env.ledger().timestamp(),
             };
@@ -522,12 +544,24 @@ impl SbtContract {
 
     // ---- #46: SBT Escrow for Conditional Transfer ----
 
-    /// Place an SBT in escrow with conditions for release.
+    /// Place an SBT in escrow with a release commitment.
+    ///
+    /// `conditions` must be the 32-byte SHA-256 digest of the release proof
+    /// (see `release_sbt_from_escrow`).
     pub fn escrow_sbt(env: Env, sbt_id: u64, escrow_agent: Address, conditions: Bytes) -> u64 {
-        Self::require_owner(&env, sbt_id);
+        let owner = Self::require_owner(&env, sbt_id);
+
+        // An owner acting as their own escrow agent could escrow the credential
+        // to themselves and release it without any third party involved.
+        if escrow_agent == owner {
+            panic_with_error!(&env, SbtError::SelfEscrowAgent);
+        }
 
         if env.storage().persistent().has(&DataKey::Escrow(sbt_id)) {
             panic_with_error!(&env, SbtError::AlreadyInEscrow);
+        }
+        if conditions.len() != ESCROW_COMMITMENT_LEN {
+            panic_with_error!(&env, SbtError::InvalidCommitment);
         }
 
         let escrow_id: u64 = env
@@ -558,9 +592,14 @@ impl SbtContract {
         escrow_id
     }
 
-    /// Release an SBT from escrow after conditions are satisfied.
+    /// Release an SBT from escrow by presenting its release proof.
+    ///
+    /// The proof is the preimage of the escrow's commitment: `sha256(proof)`
+    /// must equal the 32-byte `conditions` stored by `escrow_sbt`. A proof is
+    /// 1 to `MAX_ESCROW_PROOF_LEN` bytes. The escrow agent must authorize the
+    /// call. An escrow releases at most once, so a replayed proof is rejected.
     pub fn release_sbt_from_escrow(env: Env, sbt_id: u64, proof: Bytes) {
-        let escrow: EscrowRecord = env
+        let mut escrow: EscrowRecord = env
             .storage()
             .persistent()
             .get(&DataKey::Escrow(sbt_id))
@@ -568,19 +607,28 @@ impl SbtContract {
 
         escrow.escrow_agent.require_auth();
 
+        if escrow.released {
+            panic_with_error!(&env, SbtError::CredentialAlreadyReleased);
+        }
         if proof.is_empty() {
-            panic_with_error!(&env, SbtError::EscrowConditionsNotMet);
+            panic_with_error!(&env, SbtError::EmptyProof);
+        }
+        if proof.len() > MAX_ESCROW_PROOF_LEN {
+            panic_with_error!(&env, SbtError::ProofTooLarge);
         }
 
-        let mut updated_escrow = escrow.clone();
-        updated_escrow.released = true;
+        let digest: Bytes = env.crypto().sha256(&proof).into();
+        if digest != escrow.conditions {
+            panic_with_error!(&env, SbtError::InvalidProof);
+        }
 
+        escrow.released = true;
         env.storage()
             .persistent()
-            .set(&DataKey::Escrow(sbt_id), &updated_escrow);
+            .set(&DataKey::Escrow(sbt_id), &escrow);
 
         env.events()
-            .publish((ESCROW_RELEASED_TOPIC,), (updated_escrow.escrow_id, sbt_id));
+            .publish((ESCROW_RELEASED_TOPIC,), (escrow.escrow_id, sbt_id));
     }
 
     /// Cancels an escrow that has not been released, returning the SBT to the
@@ -804,6 +852,7 @@ impl SbtContract {
 
         for (sbt_id, instruction) in sbt_ids.iter().zip(transfers.iter()) {
             let owner = Self::require_owner(&env, sbt_id);
+            Self::ensure_transferable(&env, sbt_id);
             if !Self::evaluate_condition(&env, sbt_id, &owner, &instruction.condition) {
                 panic_with_error!(&env, SbtError::TransferConditionNotMet);
             }
@@ -931,41 +980,61 @@ impl SbtContract {
     // has no `msg.sender` equivalent, so the address regaining control must
     // be passed and authorized explicitly.
     //
-    // Security note: recovery codes are generated with `env.prng()`, which
-    // the Soroban SDK documents as unsuitable for secrets in applications
-    // with low risk tolerance. This is acceptable for the scope of this
-    // feature but should be revisited (e.g. moving to an off-chain-generated,
-    // on-chain-committed scheme) before using this contract to guard
-    // high-value identities.
+    // Codes are generated off-chain by the owner from a cryptographically
+    // secure source, and only their SHA-256 hashes are committed on-chain
+    // (`commit_sbt_recovery_codes`). The contract never receives or returns a
+    // plaintext code before it is spent, so transaction arguments and results
+    // reveal nothing that can be used for recovery. See
+    // docs/sbt-recovery-code-threat-assessment.md for why the on-chain PRNG
+    // was replaced.
 
-    /// Generates `RECOVERY_CODE_COUNT` fresh one-time recovery codes for
-    /// `sbt_id`, returning the plaintext codes. Only their SHA-256 hashes
-    /// are persisted. Owner only.
-    pub fn generate_sbt_recovery_codes(env: Env, sbt_id: u64) -> Vec<BytesN<32>> {
+    /// Commits the owner's recovery code hashes for `sbt_id`. Owner only.
+    ///
+    /// `commitments` must hold exactly `RECOVERY_CODE_COUNT` distinct values,
+    /// each `sha256(code)` for a code the owner generated off-chain. Committing
+    /// replaces any previously committed codes that were not yet used. A hash
+    /// already committed to another SBT, or one that was spent for recovery on
+    /// any SBT, is rejected.
+    pub fn commit_sbt_recovery_codes(env: Env, sbt_id: u64, commitments: Vec<BytesN<32>>) {
         Self::require_owner(&env, sbt_id);
 
-        let prng = env.prng();
-        let mut plaintext_codes: Vec<BytesN<32>> = Vec::new(&env);
-        let mut hashed_codes: Vec<BytesN<32>> = Vec::new(&env);
-
-        for _ in 0..RECOVERY_CODE_COUNT {
-            let raw: [u8; 32] = prng.gen();
-            let code = BytesN::from_array(&env, &raw);
-            let code_bytes: Bytes = code.clone().into();
-            let hash: BytesN<32> = env.crypto().sha256(&code_bytes).into();
-            plaintext_codes.push_back(code);
-            hashed_codes.push_back(hash);
+        if commitments.len() != RECOVERY_CODE_COUNT {
+            panic_with_error!(&env, SbtError::InvalidRecoveryCodeCount);
         }
 
-        env.storage()
+        // Release this SBT's unused commitments first, so the owner can
+        // recommit the same set without tripping the uniqueness check below.
+        let codes_key = DataKey::RecoveryCodes(sbt_id);
+        if let Some(previous) = env
+            .storage()
             .persistent()
-            .set(&DataKey::RecoveryCodes(sbt_id), &hashed_codes);
+            .get::<DataKey, Vec<BytesN<32>>>(&codes_key)
+        {
+            for hash in previous.iter() {
+                env.storage()
+                    .persistent()
+                    .remove(&DataKey::RecoveryCodeOwner(hash));
+            }
+        }
 
-        env.events().publish(
-            (RECOVERY_CODES_GENERATED_TOPIC, sbt_id),
-            hashed_codes.len(),
-        );
-        plaintext_codes
+        for i in 0..commitments.len() {
+            let hash = commitments.get(i).unwrap();
+            for j in (i + 1)..commitments.len() {
+                if commitments.get(j).unwrap() == hash {
+                    panic_with_error!(&env, SbtError::DuplicateRecoveryCode);
+                }
+            }
+            let owner_key = DataKey::RecoveryCodeOwner(hash);
+            if env.storage().persistent().has(&owner_key) {
+                panic_with_error!(&env, SbtError::RecoveryCodeInUse);
+            }
+            env.storage().persistent().set(&owner_key, &sbt_id);
+        }
+
+        env.storage().persistent().set(&codes_key, &commitments);
+
+        env.events()
+            .publish((RECOVERY_CODES_GENERATED_TOPIC, sbt_id), commitments.len());
     }
 
     /// Reclaims `sbt_id` for `new_holder` by redeeming a still-unused
@@ -985,10 +1054,8 @@ impl SbtContract {
         // attempt budget is consumed.
         Self::load_owner(&env, sbt_id);
 
-        // A fractionally-owned SBT has no single holder to reassign.
-        if env.storage().persistent().has(&DataKey::FractionalOwnership(sbt_id)) {
-            panic_with_error!(&env, SbtError::FractionalOwnershipExists);
-        }
+        // A fractionally-owned or escrowed SBT must not change holder.
+        Self::ensure_transferable(&env, sbt_id);
 
         Self::enforce_recovery_rate_limit(&env, sbt_id);
 
@@ -1150,6 +1217,27 @@ impl SbtContract {
         let owner = Self::load_owner(env, sbt_id);
         owner.require_auth();
         owner
+    }
+
+    /// Guards every path that changes an SBT's holder. A credential cannot
+    /// change holder while it is fractionally owned (no single holder to
+    /// reassign) or while an unreleased escrow is pending on it.
+    fn ensure_transferable(env: &Env, sbt_id: u64) {
+        if Self::is_fractional(env.clone(), sbt_id) {
+            panic_with_error!(env, SbtError::FractionalOwnershipExists);
+        }
+        if Self::has_active_escrow(env, sbt_id) {
+            panic_with_error!(env, SbtError::EscrowActive);
+        }
+    }
+
+    /// True when the SBT has an escrow record that has not been released.
+    fn has_active_escrow(env: &Env, sbt_id: u64) -> bool {
+        env.storage()
+            .persistent()
+            .get::<DataKey, EscrowRecord>(&DataKey::Escrow(sbt_id))
+            .map(|escrow| !escrow.released)
+            .unwrap_or(false)
     }
 
     fn has_active_delegation(env: &Env, sbt_id: u64) -> bool {

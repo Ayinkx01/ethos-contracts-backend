@@ -8,13 +8,41 @@
 /// on miss (read-through with promotion), and via a scheduled consistency
 /// verification job with automatic drift healing (#360).
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::clock::{Clock, SystemClock};
 use crate::models::{Vault, VaultSummary};
+
+/// Error returned when a value cannot be losslessly converted into a target
+/// integer type (see #1143).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CastError {
+    pub context: &'static str,
+    pub value: u128,
+}
+
+impl std::fmt::Display for CastError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "value {} out of range for {} in {}",
+            self.value, stringify!(u64), self.context
+        )
+    }
+}
+
+impl std::error::Error for CastError {}
+
+fn usize_to_u64(value: usize, context: &'static str) -> Result<u64, CastError> {
+    u64::try_from(value).map_err(|_| CastError {
+        context,
+        value: value as u128,
+    })
+}
 
 fn lock_cache<T>(cache: &Mutex<T>) -> MutexGuard<'_, T> {
     cache.lock().unwrap_or_else(|poisoned| {
@@ -91,8 +119,7 @@ struct Entry<T> {
 }
 
 impl<T: Clone> Entry<T> {
-    fn new(value: T, ttl: Duration) -> Self {
-        let now = Instant::now();
+    fn new(value: T, ttl: Duration, now: Instant) -> Self {
         Self {
             value,
             inserted_at: now,
@@ -102,13 +129,13 @@ impl<T: Clone> Entry<T> {
         }
     }
 
-    fn is_expired(&self) -> bool {
-        self.inserted_at.elapsed() >= self.ttl
+    fn is_expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.inserted_at) >= self.ttl
     }
 
-    fn access(&mut self) -> T {
+    fn access(&mut self, now: Instant) -> T {
         self.access_count += 1;
-        self.last_accessed = Instant::now();
+        self.last_accessed = now;
         self.value.clone()
     }
 }
@@ -121,6 +148,7 @@ struct L1Cache {
     summaries: HashMap<String, Entry<VaultSummary>>,
     max_entries: usize,
     stats: L1Stats,
+    clock: Arc<dyn Clock>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -132,21 +160,27 @@ pub struct L1Stats {
 }
 
 impl L1Cache {
-    fn new(max_entries: usize) -> Self {
+    fn new(max_entries: usize, clock: Arc<dyn Clock>) -> Self {
         Self {
             vaults: HashMap::new(),
             ttl_remaining: HashMap::new(),
             summaries: HashMap::new(),
             max_entries,
             stats: L1Stats::default(),
+            clock,
         }
     }
 
+    fn now(&self) -> Instant {
+        self.clock.now()
+    }
+
     fn get_vault(&mut self, vault_id: &str) -> Option<Vault> {
+        let now = self.now();
         if let Some(entry) = self.vaults.get_mut(vault_id) {
-            if !entry.is_expired() {
+            if !entry.is_expired(now) {
                 self.stats.hits += 1;
-                return Some(entry.access());
+                return Some(entry.access(now));
             }
             self.vaults.remove(vault_id);
         }
@@ -155,24 +189,27 @@ impl L1Cache {
     }
 
     fn peek_vault(&self, vault_id: &str) -> Option<Vault> {
+        let now = self.now();
         self.vaults
             .get(vault_id)
-            .filter(|e| !e.is_expired())
+            .filter(|e| !e.is_expired(now))
             .map(|e| e.value.clone())
     }
 
     fn set_vault(&mut self, vault_id: &str, vault: Vault, ttl: Duration) {
+        let now = self.now();
         self.maybe_evict(&mut self.vaults.len().clone());
         self.vaults
-            .insert(vault_id.to_string(), Entry::new(vault, ttl));
+            .insert(vault_id.to_string(), Entry::new(vault, ttl, now));
         self.stats.insertions += 1;
     }
 
     fn get_ttl_remaining(&mut self, vault_id: &str) -> Option<Option<u64>> {
+        let now = self.now();
         if let Some(entry) = self.ttl_remaining.get_mut(vault_id) {
-            if !entry.is_expired() {
+            if !entry.is_expired(now) {
                 self.stats.hits += 1;
-                return Some(entry.access());
+                return Some(entry.access(now));
             }
             self.ttl_remaining.remove(vault_id);
         }
@@ -181,23 +218,26 @@ impl L1Cache {
     }
 
     fn peek_ttl_remaining(&self, vault_id: &str) -> Option<Option<u64>> {
+        let now = self.now();
         self.ttl_remaining
             .get(vault_id)
-            .filter(|e| !e.is_expired())
+            .filter(|e| !e.is_expired(now))
             .map(|e| e.value)
     }
 
     fn set_ttl_remaining(&mut self, vault_id: &str, value: Option<u64>, ttl: Duration) {
+        let now = self.now();
         self.ttl_remaining
-            .insert(vault_id.to_string(), Entry::new(value, ttl));
+            .insert(vault_id.to_string(), Entry::new(value, ttl, now));
         self.stats.insertions += 1;
     }
 
     fn get_summary(&mut self, vault_id: &str) -> Option<VaultSummary> {
+        let now = self.now();
         if let Some(entry) = self.summaries.get_mut(vault_id) {
-            if !entry.is_expired() {
+            if !entry.is_expired(now) {
                 self.stats.hits += 1;
-                return Some(entry.access());
+                return Some(entry.access(now));
             }
             self.summaries.remove(vault_id);
         }
@@ -206,15 +246,17 @@ impl L1Cache {
     }
 
     fn peek_summary(&self, vault_id: &str) -> Option<VaultSummary> {
+        let now = self.now();
         self.summaries
             .get(vault_id)
-            .filter(|e| !e.is_expired())
+            .filter(|e| !e.is_expired(now))
             .map(|e| e.value.clone())
     }
 
     fn set_summary(&mut self, vault_id: &str, summary: VaultSummary, ttl: Duration) {
+        let now = self.now();
         self.summaries
-            .insert(vault_id.to_string(), Entry::new(summary, ttl));
+            .insert(vault_id.to_string(), Entry::new(summary, ttl, now));
         self.stats.insertions += 1;
     }
 
@@ -231,20 +273,22 @@ impl L1Cache {
     }
 
     fn live_entry_count(&self) -> usize {
-        let vault_count = self.vaults.values().filter(|e| !e.is_expired()).count();
+        let now = self.now();
+        let vault_count = self.vaults.values().filter(|e| !e.is_expired(now)).count();
         let ttl_count = self
             .ttl_remaining
             .values()
-            .filter(|e| !e.is_expired())
+            .filter(|e| !e.is_expired(now))
             .count();
-        let summary_count = self.summaries.values().filter(|e| !e.is_expired()).count();
+        let summary_count = self.summaries.values().filter(|e| !e.is_expired(now)).count();
         vault_count.max(ttl_count).max(summary_count)
     }
 
     fn all_vault_keys(&self) -> Vec<String> {
+        let now = self.now();
         self.vaults
             .iter()
-            .filter(|(_, e)| !e.is_expired())
+            .filter(|(_, e)| !e.is_expired(now))
             .map(|(k, _)| k.clone())
             .collect()
     }
@@ -272,6 +316,7 @@ struct L2Cache {
     ttl_remaining: HashMap<String, Entry<Option<u64>>>,
     summaries: HashMap<String, Entry<VaultSummary>>,
     stats: L2Stats,
+    clock: Arc<dyn Clock>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -283,20 +328,26 @@ pub struct L2Stats {
 }
 
 impl L2Cache {
-    fn new() -> Self {
+    fn new(clock: Arc<dyn Clock>) -> Self {
         Self {
             vaults: HashMap::new(),
             ttl_remaining: HashMap::new(),
             summaries: HashMap::new(),
             stats: L2Stats::default(),
+            clock,
         }
     }
 
+    fn now(&self) -> Instant {
+        self.clock.now()
+    }
+
     fn get_vault(&mut self, vault_id: &str) -> Option<Vault> {
+        let now = self.now();
         if let Some(entry) = self.vaults.get_mut(vault_id) {
-            if !entry.is_expired() {
+            if !entry.is_expired(now) {
                 self.stats.hits += 1;
-                return Some(entry.access());
+                return Some(entry.access(now));
             }
             self.vaults.remove(vault_id);
         }
@@ -305,23 +356,26 @@ impl L2Cache {
     }
 
     fn peek_vault(&self, vault_id: &str) -> Option<Vault> {
+        let now = self.now();
         self.vaults
             .get(vault_id)
-            .filter(|e| !e.is_expired())
+            .filter(|e| !e.is_expired(now))
             .map(|e| e.value.clone())
     }
 
     fn set_vault(&mut self, vault_id: &str, vault: Vault, ttl: Duration) {
+        let now = self.now();
         self.vaults
-            .insert(vault_id.to_string(), Entry::new(vault, ttl));
+            .insert(vault_id.to_string(), Entry::new(vault, ttl, now));
         self.stats.insertions += 1;
     }
 
     fn get_ttl_remaining(&mut self, vault_id: &str) -> Option<Option<u64>> {
+        let now = self.now();
         if let Some(entry) = self.ttl_remaining.get_mut(vault_id) {
-            if !entry.is_expired() {
+            if !entry.is_expired(now) {
                 self.stats.hits += 1;
-                return Some(entry.access());
+                return Some(entry.access(now));
             }
             self.ttl_remaining.remove(vault_id);
         }
@@ -330,23 +384,26 @@ impl L2Cache {
     }
 
     fn peek_ttl_remaining(&self, vault_id: &str) -> Option<Option<u64>> {
+        let now = self.now();
         self.ttl_remaining
             .get(vault_id)
-            .filter(|e| !e.is_expired())
+            .filter(|e| !e.is_expired(now))
             .map(|e| e.value)
     }
 
     fn set_ttl_remaining(&mut self, vault_id: &str, value: Option<u64>, ttl: Duration) {
+        let now = self.now();
         self.ttl_remaining
-            .insert(vault_id.to_string(), Entry::new(value, ttl));
+            .insert(vault_id.to_string(), Entry::new(value, ttl, now));
         self.stats.insertions += 1;
     }
 
     fn get_summary(&mut self, vault_id: &str) -> Option<VaultSummary> {
+        let now = self.now();
         if let Some(entry) = self.summaries.get_mut(vault_id) {
-            if !entry.is_expired() {
+            if !entry.is_expired(now) {
                 self.stats.hits += 1;
-                return Some(entry.access());
+                return Some(entry.access(now));
             }
             self.summaries.remove(vault_id);
         }
@@ -355,15 +412,17 @@ impl L2Cache {
     }
 
     fn peek_summary(&self, vault_id: &str) -> Option<VaultSummary> {
+        let now = self.now();
         self.summaries
             .get(vault_id)
-            .filter(|e| !e.is_expired())
+            .filter(|e| !e.is_expired(now))
             .map(|e| e.value.clone())
     }
 
     fn set_summary(&mut self, vault_id: &str, summary: VaultSummary, ttl: Duration) {
+        let now = self.now();
         self.summaries
-            .insert(vault_id.to_string(), Entry::new(summary, ttl));
+            .insert(vault_id.to_string(), Entry::new(summary, ttl, now));
         self.stats.insertions += 1;
     }
 
@@ -380,20 +439,22 @@ impl L2Cache {
     }
 
     fn live_entry_count(&self) -> usize {
-        let vault_count = self.vaults.values().filter(|e| !e.is_expired()).count();
+        let now = self.now();
+        let vault_count = self.vaults.values().filter(|e| !e.is_expired(now)).count();
         let ttl_count = self
             .ttl_remaining
             .values()
-            .filter(|e| !e.is_expired())
+            .filter(|e| !e.is_expired(now))
             .count();
-        let summary_count = self.summaries.values().filter(|e| !e.is_expired()).count();
+        let summary_count = self.summaries.values().filter(|e| !e.is_expired(now)).count();
         vault_count.max(ttl_count).max(summary_count)
     }
 
     fn all_vault_keys(&self) -> Vec<String> {
+        let now = self.now();
         self.vaults
             .iter()
-            .filter(|(_, e)| !e.is_expired())
+            .filter(|(_, e)| !e.is_expired(now))
             .map(|(k, _)| k.clone())
             .collect()
     }
@@ -413,20 +474,32 @@ pub struct MultiLevelCache {
 
 impl MultiLevelCache {
     pub fn new() -> Self {
-        Self {
-            l1: Mutex::new(L1Cache::new(L1_MAX_ENTRIES)),
-            l2: Mutex::new(L2Cache::new()),
-            l1_ttl: Duration::from_secs(L1_TTL_SECS),
-            l2_ttl: Duration::from_secs(L2_TTL_SECS),
-            drift_metrics: Mutex::new(DriftMetrics::default()),
-        }
+        Self::with_clock(Arc::new(SystemClock::new()))
+    }
+
+    /// Create a cache backed by an injected clock (see #731 / #1146).
+    pub fn with_clock(clock: Arc<dyn Clock>) -> Self {
+        Self::with_ttls_and_clock(
+            Duration::from_secs(L1_TTL_SECS),
+            Duration::from_secs(L2_TTL_SECS),
+            clock,
+        )
     }
 
     /// Create with custom TTLs (useful for tests).
     pub fn with_ttls(l1_ttl: Duration, l2_ttl: Duration) -> Self {
+        Self::with_ttls_and_clock(l1_ttl, l2_ttl, Arc::new(SystemClock::new()))
+    }
+
+    /// Create with custom TTLs and an injected clock.
+    pub fn with_ttls_and_clock(
+        l1_ttl: Duration,
+        l2_ttl: Duration,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
         Self {
-            l1: Mutex::new(L1Cache::new(L1_MAX_ENTRIES)),
-            l2: Mutex::new(L2Cache::new()),
+            l1: Mutex::new(L1Cache::new(L1_MAX_ENTRIES, Arc::clone(&clock))),
+            l2: Mutex::new(L2Cache::new(clock)),
             l1_ttl,
             l2_ttl,
             drift_metrics: Mutex::new(DriftMetrics::default()),
@@ -628,8 +701,10 @@ impl MultiLevelCache {
         {
             let mut m = lock_cache(&self.drift_metrics);
             m.total_verifications += 1;
-            m.total_drifts_detected += drift_count as u64;
-            m.total_drifts_healed += healed_count as u64;
+            m.total_drifts_detected += usize_to_u64(drift_count, "drift_count")
+                .expect("drift count fits in u64");
+            m.total_drifts_healed += usize_to_u64(healed_count, "healed_count")
+                .expect("healed count fits in u64");
             m.last_verification_at = Some(now);
         }
 
@@ -698,7 +773,8 @@ impl MultiLevelCache {
         {
             let mut m = lock_cache(&self.drift_metrics);
             m.total_verifications += 1;
-            m.total_drifts_detected += drift_count as u64;
+            m.total_drifts_detected += usize_to_u64(drift_count, "drift_count")
+                .expect("drift count fits in u64");
             m.last_verification_at = Some(now);
         }
 
@@ -762,8 +838,19 @@ pub struct CacheStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::FakeClock;
     use crate::models::{Vault, VaultStatus, VaultSummary};
     use chrono::Utc;
+
+    /// Build a cache with a fake clock and short L1 TTL for expiry tests.
+    fn cache_with_fake_clock(
+        l1_ttl: Duration,
+        l2_ttl: Duration,
+    ) -> (MultiLevelCache, Arc<FakeClock>) {
+        let clock = Arc::new(FakeClock::new());
+        let cache = MultiLevelCache::with_ttls_and_clock(l1_ttl, l2_ttl, clock.clone());
+        (cache, clock)
+    }
 
     fn make_vault(id: &str) -> Vault {
         Vault {
@@ -819,11 +906,12 @@ mod tests {
     #[test]
     fn test_l2_fallback_on_l1_miss() {
         // Use a very short L1 TTL and longer L2 TTL.
-        let cache = MultiLevelCache::with_ttls(Duration::from_millis(1), Duration::from_secs(60));
+        let (cache, clock) =
+            cache_with_fake_clock(Duration::from_millis(1), Duration::from_secs(60));
         cache.set_vault("v1", make_vault("v1"));
 
-        // Wait for L1 to expire.
-        std::thread::sleep(Duration::from_millis(5));
+        // Advance the fake clock past the L1 TTL.
+        clock.advance(Duration::from_millis(5));
 
         // L1 miss → should fall back to L2.
         let result = cache.get_vault("v1");
@@ -836,9 +924,10 @@ mod tests {
 
     #[test]
     fn test_l2_promotion_to_l1() {
-        let cache = MultiLevelCache::with_ttls(Duration::from_millis(1), Duration::from_secs(60));
+        let (cache, clock) =
+            cache_with_fake_clock(Duration::from_millis(1), Duration::from_secs(60));
         cache.set_vault("v1", make_vault("v1"));
-        std::thread::sleep(Duration::from_millis(5));
+        clock.advance(Duration::from_millis(5));
 
         // First access: L1 miss → L2 hit → promote to L1.
         cache.get_vault("v1");

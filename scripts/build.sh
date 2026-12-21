@@ -42,16 +42,16 @@ for var in "${REQUIRED_VARS[@]}"; do
 done
 
 echo "Building Ethos-Protocol contracts (rustc pinned to ${EXPECTED_RUST_VERSION})..."
-cargo build --target wasm32-unknown-unknown --release --manifest-path contracts/ttl_vault/Cargo.toml
-cargo build --target wasm32-unknown-unknown --release --manifest-path contracts/zk_verifier/Cargo.toml
-cargo build --target wasm32-unknown-unknown --release --manifest-path contracts/sbt/Cargo.toml
+stellar contract build --package ttl-vault
+stellar contract build --package zk-verifier
+stellar contract build --package sbt
 echo "Build complete."
 
 # ─── Emit build artifact hashes ───────────────────────────────────────────────
 # Used by the reproducible-build CI job to diff two independent builds of the
 # same commit. Kept here (rather than duplicated in CI) so local builds can
 # also be checked with `sha256sum -c` against a known-good hash file.
-WASM_DIR="target/wasm32-unknown-unknown/release"
+WASM_DIR="target/wasm32v1-none/release"
 HASH_FILE="target/wasm-hashes.txt"
 
 if [ -d "${WASM_DIR}" ]; then

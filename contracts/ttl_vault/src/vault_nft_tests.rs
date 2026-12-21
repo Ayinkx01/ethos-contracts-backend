@@ -143,7 +143,7 @@ fn test_metadata_for_missing_vault_nft_is_rejected() {
 fn test_sale_transfers_ownership_and_pays_seller() {
     let f = setup();
     let client = TtlVaultContractClient::new(&f.env, &f.contract_id);
-    let vault_token = client.get_vault(&f.vault_id).token_address;
+    let vault_token = client.get_vault(&f.vault_id).unwrap().token_address;
     let token_client = soroban_sdk::token::Client::new(&f.env, &vault_token);
     let seller_before = token_client.balance(&f.owner);
 

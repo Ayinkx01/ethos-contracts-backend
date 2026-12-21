@@ -9,9 +9,8 @@ fn setup() -> (Env, Address, Address, Address) {
 
     let admin = Address::generate(&env);
     let owner = Address::generate(&env);
-    let contract_id = env.register_contract(None, SbtContract);
+    let contract_id = env.register(SbtContract, (&admin,));
     let client = SbtContractClient::new(&env, &contract_id);
-    client.initialize(&admin);
 
     (env, contract_id, owner, admin)
 }
@@ -24,11 +23,11 @@ fn create_escrowed_credential(
 ) -> u64 {
     let client = SbtContractClient::new(env, contract_id);
     let credential_id = client.mint(owner, &String::from_str(env, "credential"));
-    client.escrow_sbt(
-        &credential_id,
-        escrow_agent,
-        &Bytes::from_slice(env, b"condition"),
-    );
+    let commitment: Bytes = env
+        .crypto()
+        .sha256(&Bytes::from_slice(env, b"proof"))
+        .into();
+    client.escrow_sbt(&credential_id, escrow_agent, &commitment);
     credential_id
 }
 
@@ -126,7 +125,12 @@ fn atomic_release_accepts_batch_exactly_at_cap() {
 
     let mut ids = Vec::new(&env);
     for _ in 0..MAX_CREDENTIAL_BATCH {
-        ids.push_back(create_escrowed_credential(&env, &contract_id, &owner, &escrow_agent));
+        ids.push_back(create_escrowed_credential(
+            &env,
+            &contract_id,
+            &owner,
+            &escrow_agent,
+        ));
     }
 
     // All at cap — must not panic.
@@ -146,7 +150,12 @@ fn atomic_release_rejects_batch_above_cap() {
     let mut ids = Vec::new(&env);
     for _ in 0..=MAX_CREDENTIAL_BATCH {
         // MAX + 1
-        ids.push_back(create_escrowed_credential(&env, &contract_id, &owner, &escrow_agent));
+        ids.push_back(create_escrowed_credential(
+            &env,
+            &contract_id,
+            &owner,
+            &escrow_agent,
+        ));
     }
 
     let err = client

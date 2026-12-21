@@ -9,8 +9,7 @@ fn setup() -> (Env, Address, Address) {
 
     let admin = Address::generate(&env);
     let owner = Address::generate(&env);
-    let contract_id = env.register_contract(None, SbtContract);
-    SbtContractClient::new(&env, &contract_id).initialize(&admin);
+    let contract_id = env.register(SbtContract, (&admin,));
 
     (env, contract_id, owner)
 }

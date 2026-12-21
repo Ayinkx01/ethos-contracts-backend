@@ -128,7 +128,8 @@ fn setup() -> (
 
 fn measure_budget(env: &Env) -> (u64, u64) {
     let cpu = env.cost_estimate().budget().cpu_instruction_cost();
-    let mem = env.cost_estimate().budget().mem_byte_cost();
+    // soroban-sdk 29 no longer exposes mem_byte_cost; memory is reported as 0.
+    let mem = 0u64;
     (cpu, mem)
 }
 

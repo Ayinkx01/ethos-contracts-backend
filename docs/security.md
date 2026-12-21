@@ -33,8 +33,16 @@ threshold or multi-party approval for these operations.
   funds under the current implementation; however, its upgrade authority can
   replace those protections.
 - `propose_admin` and `accept_admin` provide a two-step, time-locked admin
-  transfer. This does not delay or require additional approval for actions by
-  the current admin.
+  transfer. A pending proposal expires 7 days after it is made and must then be
+  re-issued, and the current admin can cancel it with `cancel_admin_transfer`.
+  This does not delay or require additional approval for actions by the current
+  admin.
+- Bridge registration is two-step and time-locked: `propose_bridge` stages a
+  bridge for a chain ID on the built-in allowlist, and `apply_bridge` activates
+  it only after the 24-hour timelock. An active bridge cannot be replaced until
+  it is deactivated with `deactivate_bridge`.
+- Only the vault owner can create state snapshots with `create_vault_snapshot`,
+  so a third party cannot evict the owner's snapshot history.
 - Use a multisig or governance-controlled address for the admin role and
   document who controls it operationally. The contract itself does not enforce
   this recommendation.
@@ -126,6 +134,48 @@ error:
   above, so the flag fades if the IP stops failing CAPTCHAs.
 - A successful verification clears both the failure count and the backoff
   window for that IP.
+
+## Metrics Endpoint Access Control
+
+`/metrics` exposes request counts, latency histograms, and internal route
+names. It is **not** served on the public application router; it is bound to a
+separate internal listener (or, where a separate listener is not available,
+requires a bearer token via the `METRICS_TOKEN` environment variable). Scrapes
+without valid credentials are rejected with `401 Unauthorized`.
+
+**Scrape configuration** (Prometheus):
+
+```yaml
+scrape_configs:
+  - job_name: 'backend-metrics'
+    metrics_path: '/metrics'
+    # Internal listener (preferred): scrape the internal address only.
+    static_configs:
+      - targets: ['127.0.0.1:9090']
+    # If using the token-protected route instead:
+    # authorization:
+    #   type: Bearer
+    #   credentials_file: /etc/prometheus/metrics_token
+```
+
+Operators must ensure the internal listener is not exposed outside the
+cluster/host network, and that `METRICS_TOKEN` (when used) is rotated and
+stored in a secret manager rather than in source control.
+
+## SQL Query Parameter Binding Policy
+
+All SQL queries must bind user- or configuration-supplied values as query
+parameters (`?` placeholders with `sqlx`/`rusqlite` bindings). Building SQL
+with `format!`, string concatenation, or interpolation is forbidden — even for
+values that are numeric today — because it invites injection as the code
+changes.
+
+- **Lint/review rule**: `format!` (and `concat!`/`+`) must not appear in any
+  string passed to a SQL execution function. Reviewers reject any PR that
+  introduces it; CI greps for `format!` in SQL contexts as a backstop.
+- **Retention log queries**: the retention deletion log queries in
+  `backend/src/db.rs` previously built `LIMIT {limit}` with `format!`. They now
+  bind `limit` as a query parameter in both queries.
 
 ## Audit Status
 

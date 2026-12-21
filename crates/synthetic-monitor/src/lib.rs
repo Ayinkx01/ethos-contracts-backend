@@ -347,6 +347,9 @@ mod tests {
         count: AtomicUsize,
     }
 
+    // `&CountingSink` is a reference type, so `&self` is a double reference; the
+    // trait signature requires it and the extra indirection is intentional.
+    #[allow(clippy::needless_borrow)]
     impl AlertSink for &CountingSink {
         fn alert(&self, alert: &SyntheticAlert) {
             self.count.fetch_add(1, Ordering::SeqCst);

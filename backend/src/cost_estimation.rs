@@ -1,6 +1,13 @@
 // #72 — Request Cost Estimation
 // Implements: operation cost model, POST /estimate-cost, cost breakdown, scenario-based estimation
 
+// #1143 — Money-handling module: forbid lossy integer casts.
+#![deny(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap
+)]
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -122,6 +129,9 @@ impl CostBreakdown {
             read_entries_fee_stroops: read_entries,
             rent_fee_stroops: rent,
             total_stroops: total,
+            // #1143 — Audited cast: `u64 -> f64` is a widening conversion that
+            // never truncates or wraps (only loses precision above 2^53, which
+            // is acceptable for a human-readable XLM display value).
             total_xlm: total as f64 / 10_000_000.0,
             notes,
         }
@@ -513,6 +523,7 @@ mod tests {
     fn test_total_xlm_conversion() {
         let e = estimator();
         let resp = e.estimate(&req(OperationType::CreateVault));
+        // #1143 — Audited cast: `u64 -> f64` is widening and cannot truncate.
         let expected_xlm = resp.breakdown.total_stroops as f64 / 10_000_000.0;
         assert!((resp.breakdown.total_xlm - expected_xlm).abs() < 0.000_001);
     }

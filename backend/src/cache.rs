@@ -19,12 +19,36 @@
 ///   deflate-compression for serialised values above a configurable byte
 ///   threshold; decompression happens automatically on retrieval.
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::clock::{Clock, SystemClock};
 use crate::models::{Vault, VaultSummary};
+
+/// Typed error returned when a numeric conversion in the cache cannot be
+/// represented losslessly (#1143).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CacheError {
+    /// A value could not be converted into the target integer type.
+    ConversionOverflow {
+        context: &'static str,
+        value: u128,
+    },
+}
+
+impl std::fmt::Display for CacheError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CacheError::ConversionOverflow { context, value } => {
+                write!(f, "cache conversion overflow in {context}: {value}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CacheError {}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
@@ -92,13 +116,29 @@ fn compress(data: &[u8]) -> Vec<u8> {
     // then LEN / NLEN, then the raw bytes.  This is valid deflate and can be
     // decompressed by any compliant decoder.  It does not achieve compression
     // but is dependency-free.  Swap with flate2 for real compression.
-    let len = data.len() as u16;
-    let nlen = !len;
-    let mut out = Vec::with_capacity(5 + data.len());
-    out.push(0x01); // BFINAL=1, BTYPE=00 (no compression)
-    out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(&nlen.to_le_bytes());
-    out.extend_from_slice(data);
+    //
+    // A stored block can only encode a length that fits in `u16`.  Rather than
+    // silently truncating (which would corrupt the payload), emit a sequence of
+    // stored blocks, each carrying at most `u16::MAX` bytes.
+    const MAX_BLOCK: usize = u16::MAX as usize;
+    let mut out = Vec::with_capacity(data.len() + 5 * data.len().div_ceil(MAX_BLOCK).max(1));
+    let mut chunks = data.chunks(MAX_BLOCK).peekable();
+    if chunks.peek().is_none() {
+        // Empty input still needs one (empty) stored block.
+        out.push(0x01);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&u16::MAX.to_le_bytes());
+        return out;
+    }
+    while let Some(chunk) = chunks.next() {
+        let is_last = chunks.peek().is_none();
+        let len = u16::try_from(chunk.len()).unwrap_or(u16::MAX);
+        let nlen = !len;
+        out.push(if is_last { 0x01 } else { 0x00 });
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&nlen.to_le_bytes());
+        out.extend_from_slice(chunk);
+    }
     out
 }
 
@@ -106,21 +146,36 @@ fn compress(data: &[u8]) -> Vec<u8> {
 ///
 /// Returns `None` if the data is malformed.
 fn decompress(data: &[u8]) -> Option<Vec<u8>> {
-    // Expect at least the 5-byte stored-block header.
-    if data.len() < 5 {
-        return None;
+    // Decode a sequence of stored deflate blocks until the final block.
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    loop {
+        if data.len() < offset + 5 {
+            return None;
+        }
+        let header = data[offset];
+        let bfinal = header & 0x01;
+        let btype = (header >> 1) & 0x03;
+        if btype != 0 {
+            return None;
+        }
+        let len = usize::from(u16::from_le_bytes([data[offset + 1], data[offset + 2]]));
+        let nlen = u16::from_le_bytes([data[offset + 3], data[offset + 4]]);
+        let len_check = u16::from_le_bytes([data[offset + 1], data[offset + 2]]);
+        if len_check != !nlen {
+            return None;
+        }
+        let start = offset + 5;
+        let end = start.checked_add(len)?;
+        if data.len() < end {
+            return None;
+        }
+        out.extend_from_slice(&data[start..end]);
+        offset = end;
+        if bfinal == 1 {
+            return Some(out);
+        }
     }
-    let _bfinal_btype = data[0];
-    let len = u16::from_le_bytes([data[1], data[2]]) as usize;
-    let nlen = u16::from_le_bytes([data[3], data[4]]);
-    let len_check = u16::from_le_bytes([data[1], data[2]]);
-    if len_check != !nlen {
-        return None;
-    }
-    if data.len() < 5 + len {
-        return None;
-    }
-    Some(data[5..5 + len].to_vec())
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -182,6 +237,12 @@ struct CacheEntry {
     version: u64,
 }
 
+/// Convert a `Duration` to whole seconds, saturating at `u64::MAX` rather than
+/// wrapping (#1143).
+fn duration_secs_saturating(d: Duration) -> u64 {
+    u64::try_from(d.as_secs()).unwrap_or(u64::MAX)
+}
+
 /// Outcome of classifying a cached slot before metrics/decoding are applied.
 ///
 /// Classification is confined to a scoped block so the mutable borrow of the
@@ -199,41 +260,44 @@ enum CachedLookup {
 
 /// Classify one cached slot, clearing it when expired.  Metrics are applied
 /// by the caller once its borrow of the map has ended.
-fn classify_slot(slot: &mut Option<CacheEntry>, staleness_ratio: f64) -> CachedLookup {
+fn classify_slot(
+    slot: &mut Option<CacheEntry>,
+    staleness_ratio: f64,
+    now: Instant,
+) -> CachedLookup {
     match slot.as_ref() {
-        Some(entry) if entry.is_expired() => {
+        Some(entry) if entry.is_expired_at(now) => {
             slot.take();
             CachedLookup::Expired
         }
-        Some(entry) if entry.is_stale(staleness_ratio) => CachedLookup::Stale,
+        Some(entry) if entry.is_stale_at(staleness_ratio, now) => CachedLookup::Stale,
         Some(entry) => CachedLookup::Hit(entry.value.clone()),
         None => CachedLookup::Miss,
     }
 }
 
 impl CacheEntry {
-    fn new(value: MaybeCompressed, ttl: Duration, version: u64) -> Self {
+    fn new(value: MaybeCompressed, ttl: Duration, version: u64, now: Instant) -> Self {
         Self {
             value,
-            inserted_at: Instant::now(),
+            inserted_at: now,
             ttl,
             version,
         }
     }
 
-    fn is_expired(&self) -> bool {
-        self.inserted_at.elapsed() >= self.ttl
+    fn age_at(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.inserted_at)
+    }
+
+    fn is_expired_at(&self, now: Instant) -> bool {
+        self.age_at(now) >= self.ttl
     }
 
     /// #90 – true when the entry has consumed more than `ratio` of its TTL.
-    fn is_stale(&self, ratio: f64) -> bool {
+    fn is_stale_at(&self, ratio: f64, now: Instant) -> bool {
         let threshold = self.ttl.mul_f64(ratio.clamp(0.0, 1.0));
-        self.inserted_at.elapsed() >= threshold
-    }
-
-    /// Age of this entry.
-    fn age(&self) -> Duration {
-        self.inserted_at.elapsed()
+        self.age_at(now) >= threshold
     }
 }
 
@@ -256,10 +320,13 @@ impl VaultCacheEntries {
         }
     }
 
-    fn has_live_entry(&self) -> bool {
-        self.vault.as_ref().is_some_and(|e| !e.is_expired())
-            || self.ttl_remaining.as_ref().is_some_and(|e| !e.is_expired())
-            || self.summary.as_ref().is_some_and(|e| !e.is_expired())
+    fn has_live_entry(&self, now: Instant) -> bool {
+        self.vault.as_ref().is_some_and(|e| !e.is_expired_at(now))
+            || self
+                .ttl_remaining
+                .as_ref()
+                .is_some_and(|e| !e.is_expired_at(now))
+            || self.summary.as_ref().is_some_and(|e| !e.is_expired_at(now))
     }
 }
 
@@ -322,16 +389,23 @@ struct CacheInner {
     metrics: CacheMetrics,
     /// #89 – global version counter; incremented on every write.
     global_version: u64,
+    /// #1146 – injected clock used for all TTL/staleness decisions.
+    clock: Arc<dyn Clock>,
 }
 
 impl CacheInner {
-    fn new(config: CacheConfig) -> Self {
+    fn new(config: CacheConfig, clock: Arc<dyn Clock>) -> Self {
         Self {
             map: HashMap::new(),
             config,
             metrics: CacheMetrics::default(),
             global_version: 0,
+            clock,
         }
+    }
+
+    fn now(&self) -> Instant {
+        self.clock.now()
     }
 
     fn next_version(&mut self) -> u64 {
@@ -340,7 +414,7 @@ impl CacheInner {
     }
 
     /// #88 – Evict the oldest live entry when the map is at capacity.
-    fn evict_if_needed(&mut self) {
+    fn evict_if_needed(&mut self, now: Instant) {
         if self.map.len() < self.config.max_entries {
             return;
         }
@@ -350,9 +424,9 @@ impl CacheInner {
             .iter()
             .filter_map(|(id, entries)| {
                 let oldest_age = [
-                    entries.vault.as_ref().map(|e| e.age()),
-                    entries.ttl_remaining.as_ref().map(|e| e.age()),
-                    entries.summary.as_ref().map(|e| e.age()),
+                    entries.vault.as_ref().map(|e| e.age_at(now)),
+                    entries.ttl_remaining.as_ref().map(|e| e.age_at(now)),
+                    entries.summary.as_ref().map(|e| e.age_at(now)),
                 ]
                 .iter()
                 .flatten()
@@ -382,7 +456,7 @@ pub struct VaultCache {
 }
 
 impl VaultCache {
-    /// Create a new cache with default configuration.
+    /// Create a new cache with default configuration and the system clock.
     pub fn new() -> Self {
         Self::with_config(CacheConfig::default())
     }
@@ -395,10 +469,17 @@ impl VaultCache {
         })
     }
 
-    /// Create a cache with full configuration control.
+    /// Create a cache with full configuration control and the system clock.
     pub fn with_config(config: CacheConfig) -> Self {
+        Self::with_config_and_clock(config, Arc::new(SystemClock))
+    }
+
+    /// Create a cache with full configuration control and an injected clock
+    /// (#1146).  Tests pass a fake clock so TTL/staleness can be advanced
+    /// deterministically without real sleeps.
+    pub fn with_config_and_clock(config: CacheConfig, clock: Arc<dyn Clock>) -> Self {
         Self {
-            inner: Mutex::new(CacheInner::new(config)),
+            inner: Mutex::new(CacheInner::new(config, clock)),
         }
     }
 
@@ -421,7 +502,7 @@ impl VaultCache {
     pub fn auto_tune(&self) -> Duration {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let ratio = inner.metrics.hit_ratio();
-        let current_secs = inner.config.ttl.as_secs();
+        let current_secs = duration_secs_saturating(inner.config.ttl);
 
         let new_secs = if ratio >= 0.8 {
             (current_secs + current_secs / 5).min(MAX_TTL_SECS)
@@ -449,11 +530,12 @@ impl VaultCache {
     pub fn get_vault(&self, vault_id: &str) -> Option<Vault> {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let staleness_ratio = inner.config.staleness_ratio;
+        let now = inner.now();
         let lookup = inner
             .map
             .get_mut(vault_id)
             .map_or(CachedLookup::Miss, |entries| {
-                classify_slot(&mut entries.vault, staleness_ratio)
+                classify_slot(&mut entries.vault, staleness_ratio, now)
             });
 
         match lookup {
@@ -476,7 +558,8 @@ impl VaultCache {
     /// Insert or update the cached `Vault` for `vault_id`.
     pub fn set_vault(&self, vault_id: &str, vault: Vault) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        inner.evict_if_needed();
+        let now = inner.now();
+        inner.evict_if_needed(now);
         let ttl = inner.config.ttl;
         let threshold = inner.config.compression_threshold;
         let version = inner.next_version();
@@ -485,7 +568,7 @@ impl VaultCache {
             .map
             .entry(vault_id.to_string())
             .or_insert_with(VaultCacheEntries::new);
-        entries.vault = Some(CacheEntry::new(encoded, ttl, version));
+        entries.vault = Some(CacheEntry::new(encoded, ttl, version, now));
     }
 
     // ── get_ttl_remaining / set_ttl_remaining ─────────────────────────────────
@@ -499,11 +582,12 @@ impl VaultCache {
     pub fn get_ttl_remaining(&self, vault_id: &str) -> Option<Option<u64>> {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let staleness_ratio = inner.config.staleness_ratio;
+        let now = inner.now();
         let lookup = inner
             .map
             .get_mut(vault_id)
             .map_or(CachedLookup::Miss, |entries| {
-                classify_slot(&mut entries.ttl_remaining, staleness_ratio)
+                classify_slot(&mut entries.ttl_remaining, staleness_ratio, now)
             });
 
         match lookup {
@@ -526,7 +610,8 @@ impl VaultCache {
     /// Insert or update the cached TTL-remaining value for `vault_id`.
     pub fn set_ttl_remaining(&self, vault_id: &str, ttl_remaining: Option<u64>) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        inner.evict_if_needed();
+        let now = inner.now();
+        inner.evict_if_needed(now);
         let ttl = inner.config.ttl;
         let threshold = inner.config.compression_threshold;
         let version = inner.next_version();
@@ -535,7 +620,7 @@ impl VaultCache {
             .map
             .entry(vault_id.to_string())
             .or_insert_with(VaultCacheEntries::new);
-        entries.ttl_remaining = Some(CacheEntry::new(encoded, ttl, version));
+        entries.ttl_remaining = Some(CacheEntry::new(encoded, ttl, version, now));
     }
 
     // ── get_vault_summary / set_vault_summary ─────────────────────────────────
@@ -545,11 +630,12 @@ impl VaultCache {
     pub fn get_vault_summary(&self, vault_id: &str) -> Option<VaultSummary> {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let staleness_ratio = inner.config.staleness_ratio;
+        let now = inner.now();
         let lookup = inner
             .map
             .get_mut(vault_id)
             .map_or(CachedLookup::Miss, |entries| {
-                classify_slot(&mut entries.summary, staleness_ratio)
+                classify_slot(&mut entries.summary, staleness_ratio, now)
             });
 
         match lookup {
@@ -572,7 +658,8 @@ impl VaultCache {
     /// Insert or update the cached `VaultSummary` for `vault_id`.
     pub fn set_vault_summary(&self, vault_id: &str, summary: VaultSummary) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        inner.evict_if_needed();
+        let now = inner.now();
+        inner.evict_if_needed(now);
         let ttl = inner.config.ttl;
         let threshold = inner.config.compression_threshold;
         let version = inner.next_version();
@@ -581,7 +668,7 @@ impl VaultCache {
             .map
             .entry(vault_id.to_string())
             .or_insert_with(VaultCacheEntries::new);
-        entries.summary = Some(CacheEntry::new(encoded, ttl, version));
+        entries.summary = Some(CacheEntry::new(encoded, ttl, version, now));
     }
 
     // ── Invalidation ──────────────────────────────────────────────────────────
@@ -601,7 +688,12 @@ impl VaultCache {
     /// Return how many vault IDs currently have at least one live entry.
     pub fn live_entry_count(&self) -> usize {
         let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        inner.map.values().filter(|e| e.has_live_entry()).count()
+        let now = inner.now();
+        inner
+            .map
+            .values()
+            .filter(|e| e.has_live_entry(now))
+            .count()
     }
 
     // ── #89 – Distributed cache coherence ─────────────────────────────────────
@@ -677,11 +769,12 @@ impl VaultCache {
     pub fn is_stale(&self, vault_id: &str) -> bool {
         let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let ratio = inner.config.staleness_ratio;
+        let now = inner.now();
         inner
             .map
             .get(vault_id)
             .and_then(|e| e.vault.as_ref())
-            .map(|e| !e.is_expired() && e.is_stale(ratio))
+            .map(|e| !e.is_expired_at(now) && e.is_stale_at(ratio, now))
             .unwrap_or(false)
     }
 
@@ -736,8 +829,24 @@ impl Default for VaultCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::FakeClock;
     use crate::models::{Vault, VaultStatus, VaultSummary};
     use chrono::Utc;
+
+    /// Build a cache backed by a fake clock so tests can advance time
+    /// deterministically instead of sleeping (#1146).
+    fn cache_with_fake_clock(config: CacheConfig) -> (VaultCache, Arc<FakeClock>) {
+        let clock = Arc::new(FakeClock::new());
+        let cache = VaultCache::with_config_and_clock(config, clock.clone());
+        (cache, clock)
+    }
+
+    fn cache_with_ttl_and_fake_clock(ttl: Duration) -> (VaultCache, Arc<FakeClock>) {
+        cache_with_fake_clock(CacheConfig {
+            ttl,
+            ..CacheConfig::default()
+        })
+    }
 
     fn make_vault(id: &str) -> Vault {
         Vault {
@@ -783,9 +892,9 @@ mod tests {
 
     #[test]
     fn test_vault_cache_expires_after_ttl() {
-        let cache = VaultCache::with_ttl(Duration::from_millis(1));
+        let (cache, clock) = cache_with_ttl_and_fake_clock(Duration::from_millis(1));
         cache.set_vault("v1", make_vault("v1"));
-        std::thread::sleep(Duration::from_millis(5));
+        clock.advance(Duration::from_millis(5));
         assert!(cache.get_vault("v1").is_none());
     }
 
@@ -826,9 +935,9 @@ mod tests {
 
     #[test]
     fn test_ttl_remaining_expires_after_ttl() {
-        let cache = VaultCache::with_ttl(Duration::from_millis(1));
+        let (cache, clock) = cache_with_ttl_and_fake_clock(Duration::from_millis(1));
         cache.set_ttl_remaining("v1", Some(100));
-        std::thread::sleep(Duration::from_millis(5));
+        clock.advance(Duration::from_millis(5));
         assert!(cache.get_ttl_remaining("v1").is_none());
     }
 
@@ -852,9 +961,9 @@ mod tests {
 
     #[test]
     fn test_vault_summary_expires_after_ttl() {
-        let cache = VaultCache::with_ttl(Duration::from_millis(1));
+        let (cache, clock) = cache_with_ttl_and_fake_clock(Duration::from_millis(1));
         cache.set_vault_summary("v1", make_summary("v1"));
-        std::thread::sleep(Duration::from_millis(5));
+        clock.advance(Duration::from_millis(5));
         assert!(cache.get_vault_summary("v1").is_none());
     }
 
@@ -950,9 +1059,9 @@ mod tests {
 
     #[test]
     fn test_live_entry_count_zero_after_expiry() {
-        let cache = VaultCache::with_ttl(Duration::from_millis(1));
+        let (cache, clock) = cache_with_ttl_and_fake_clock(Duration::from_millis(1));
         cache.set_vault("v1", make_vault("v1"));
-        std::thread::sleep(Duration::from_millis(5));
+        clock.advance(Duration::from_millis(5));
         assert_eq!(cache.live_entry_count(), 0);
     }
 
@@ -1258,6 +1367,18 @@ mod tests {
     fn test_compress_decompress_empty() {
         let original: &[u8] = b"";
         let compressed = compress(original);
+        let decompressed = decompress(&compressed).expect("valid compressed data");
+        assert_eq!(decompressed, original);
+    }
+
+    #[test]
+    fn test_compress_decompress_large_payload() {
+        // Larger than u16::MAX so the encoder must emit multiple stored blocks
+        // instead of truncating the length (#1143).
+        let original: Vec<u8> = (0..(u16::MAX as usize * 2 + 17))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let compressed = compress(&original);
         let decompressed = decompress(&compressed).expect("valid compressed data");
         assert_eq!(decompressed, original);
     }
