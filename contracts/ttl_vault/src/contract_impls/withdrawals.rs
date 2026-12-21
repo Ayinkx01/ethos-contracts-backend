@@ -337,19 +337,35 @@ impl TtlVaultContract {
         }
         caller.require_auth();
 
-        let vault = Self::try_load_vault(&env, vault_id).ok_or(ContractError::VaultNotFound)?;
+        let mut vault = Self::try_load_vault(&env, vault_id).ok_or(ContractError::VaultNotFound)?;
         if caller != vault.owner {
             return Err(ContractError::NotOwner);
+        }
+        // Only one escrow may be pending per vault: the record is keyed by vault_id,
+        // so overwriting it would orphan the earlier reservation (Issue #1051).
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::WithdrawalEscrow(vault_id))
+        {
+            return Err(ContractError::WithdrawalEscrowExists);
         }
         if vault.balance < amount {
             return Err(ContractError::InsufficientBalance);
         }
 
+        // Issue #1051: reserve the funds by debiting the balance now. Every normal
+        // withdrawal path reads `vault.balance`, so the reserved amount cannot be
+        // paid out elsewhere while the escrow is pending.
         let now = env.ledger().timestamp();
+        vault.balance -= amount;
+        Self::save_vault(&env, vault_id, &vault);
+
         let escrow = WithdrawalEscrow {
             vault_id,
             amount,
             timestamp: now,
+            expires_at: now.saturating_add(vault.check_in_interval),
             beneficiary: beneficiary.clone(),
             verified: false,
         };
@@ -367,6 +383,77 @@ impl TtlVaultContract {
             (WITHDRAWAL_ESCROW_CREATED_TOPIC, vault_id),
             (amount, beneficiary),
         );
+        Ok(())
+    }
+
+    /// Cancels a pending withdrawal escrow and returns its reserved amount to the
+    /// vault balance (Issue #1051).
+    ///
+    /// # Arguments
+    /// * `env` - The Soroban environment
+    /// * `vault_id` - The vault ID
+    /// * `caller` - The caller address (must be the vault owner)
+    ///
+    /// # Errors
+    /// * `ContractError::VaultNotFound` - If no pending escrow exists for the vault
+    /// * `ContractError::NotOwner` - If caller is not the vault owner
+    pub fn cancel_withdrawal_escrow(
+        env: Env,
+        vault_id: u64,
+        caller: Address,
+    ) -> Result<(), ContractError> {
+        caller.require_auth();
+
+        let mut vault = Self::try_load_vault(&env, vault_id).ok_or(ContractError::VaultNotFound)?;
+        if caller != vault.owner {
+            return Err(ContractError::NotOwner);
+        }
+        let escrow = env
+            .storage()
+            .persistent()
+            .get::<DataKey, WithdrawalEscrow>(&DataKey::WithdrawalEscrow(vault_id))
+            .ok_or(ContractError::VaultNotFound)?;
+
+        // Checks-Effects-Interactions: clear the reservation before any further work.
+        env.storage()
+            .persistent()
+            .remove(&DataKey::WithdrawalEscrow(vault_id));
+        vault.balance += escrow.amount;
+        Self::save_vault(&env, vault_id, &vault);
+
+        env.events()
+            .publish((WITHDRAWAL_ESCROW_CANCELLED_TOPIC, vault_id), escrow.amount);
+        Ok(())
+    }
+
+    /// Releases the reservation of an escrow whose verification window has passed
+    /// and returns its amount to the vault balance (Issue #1051).
+    ///
+    /// Callable by anyone once `expires_at` has been reached, so that a beneficiary
+    /// who never verifies cannot lock funds indefinitely.
+    ///
+    /// # Errors
+    /// * `ContractError::VaultNotFound` - If no pending escrow exists for the vault
+    /// * `ContractError::WithdrawalEscrowNotExpired` - If the escrow has not expired yet
+    pub fn expire_withdrawal_escrow(env: Env, vault_id: u64) -> Result<(), ContractError> {
+        let mut vault = Self::try_load_vault(&env, vault_id).ok_or(ContractError::VaultNotFound)?;
+        let escrow = env
+            .storage()
+            .persistent()
+            .get::<DataKey, WithdrawalEscrow>(&DataKey::WithdrawalEscrow(vault_id))
+            .ok_or(ContractError::VaultNotFound)?;
+        if env.ledger().timestamp() < escrow.expires_at {
+            return Err(ContractError::WithdrawalEscrowNotExpired);
+        }
+
+        env.storage()
+            .persistent()
+            .remove(&DataKey::WithdrawalEscrow(vault_id));
+        vault.balance += escrow.amount;
+        Self::save_vault(&env, vault_id, &vault);
+
+        env.events()
+            .publish((WITHDRAWAL_ESCROW_EXPIRED_TOPIC, vault_id), escrow.amount);
         Ok(())
     }
 
@@ -392,7 +479,7 @@ impl TtlVaultContract {
         Self::assert_not_paused(&env);
         caller.require_auth();
 
-        let mut vault = Self::load_vault(&env, vault_id);
+        let vault = Self::load_vault(&env, vault_id);
         let escrow = env
             .storage()
             .persistent()
@@ -405,6 +492,18 @@ impl TtlVaultContract {
         if escrow.verified {
             return Err(ContractError::InvalidAmount);
         }
+        if env.ledger().timestamp() >= escrow.expires_at {
+            return Err(ContractError::WithdrawalEscrowExpired);
+        }
+
+        // Issue #1051/#1052: the escrowed amount was already debited from
+        // `vault.balance` at creation, so it is reserved in the contract and the
+        // payout must not touch the balance again. Subtracting here could drive
+        // the balance negative once normal paths have spent the rest of it.
+        // Clear the record before the external token call (Checks-Effects-Interactions).
+        env.storage()
+            .persistent()
+            .remove(&DataKey::WithdrawalEscrow(vault_id));
 
         let token_client = token::Client::new(&env, &vault.token_address);
         crate::aml::require_compliant(&env, &escrow.beneficiary);
@@ -413,12 +512,7 @@ impl TtlVaultContract {
             &escrow.beneficiary,
             &escrow.amount,
         );
-        vault.balance -= escrow.amount;
-        Self::save_vault(&env, vault_id, &vault);
 
-        env.storage()
-            .persistent()
-            .remove(&DataKey::WithdrawalEscrow(vault_id));
         env.events()
             .publish((WITHDRAWAL_ESCROW_VERIFIED_TOPIC, vault_id), escrow.amount);
         Ok(())
@@ -429,6 +523,12 @@ impl TtlVaultContract {
     /// Rolls back a withdrawal if fraud is detected.
     ///
     /// Only the vault owner can initiate a rollback within a certain time window.
+    ///
+    /// Issue #1050: the rollback must be backed by a recorded withdrawal. It needs an
+    /// unconsumed withdrawal of at least `rollback_amount` made within the last
+    /// `WITHDRAWAL_ROLLBACK_WINDOW_SECONDS`. The tokens are transferred back from the
+    /// owner into the contract, and the withdrawal record is consumed, so it cannot back
+    /// a second rollback or a `reverse_withdrawal`.
     ///
     /// # Arguments
     /// * `env` - The Soroban environment
@@ -445,6 +545,12 @@ impl TtlVaultContract {
     ///
     /// # Returns
     /// `Ok(())` on success
+    ///
+    /// # Errors
+    /// * `ContractError::InvalidAmount` - If `rollback_amount` is not positive
+    /// * `ContractError::NotOwner` - If caller is not the vault owner
+    /// * `ContractError::Paused` - If the contract is paused
+    /// * `ContractError::NoRollbackableWithdrawal` - If no eligible withdrawal covers the amount
     pub fn rollback_withdrawal(
         env: Env,
         vault_id: u64,
@@ -463,20 +569,68 @@ impl TtlVaultContract {
             return Err(ContractError::NotOwner);
         }
 
+        if Self::load_paused(&env) {
+            return Err(ContractError::Paused);
+        }
+
+        // Issue #1050: a rollback must be backed by a recorded withdrawal. Find the newest
+        // unconsumed withdrawal inside the rollback window that covers `rollback_amount`.
+        // Records are written in time order, so the scan stops at the first one outside the window.
         let now = env.ledger().timestamp();
+        let next_id: u64 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::WithdrawalReversalCounter(vault_id))
+            .unwrap_or(0);
+        let mut backing: Option<(u64, WithdrawalReversal)> = None;
+        let mut id = next_id;
+        while id > 0 {
+            id -= 1;
+            let key = DataKey::WithdrawalReversal(vault_id, id);
+            let Some(record) = env
+                .storage()
+                .persistent()
+                .get::<DataKey, WithdrawalReversal>(&key)
+            else {
+                continue;
+            };
+            if now > record.withdrawn_at + WITHDRAWAL_ROLLBACK_WINDOW_SECONDS {
+                break;
+            }
+            if !record.reversed && record.amount >= rollback_amount {
+                backing = Some((id, record));
+                break;
+            }
+        }
+        let Some((withdrawal_id, mut record)) = backing else {
+            return Err(ContractError::NoRollbackableWithdrawal);
+        };
+
+        // Move the rolled-back tokens back into the contract, so the restored balance is
+        // backed by real funds rather than by the balance field alone.
+        let token_client = token::Client::new(&env, &vault.token_address);
+        token_client.transfer(
+            &vault.owner,
+            env.current_contract_address(),
+            &rollback_amount,
+        );
+
+        // Restore from the record, then consume it so it cannot back another rollback or reversal.
+        vault.balance += rollback_amount;
+        Self::save_vault(&env, vault_id, &vault);
+        record.reversed = true;
+        env.storage().persistent().set(
+            &DataKey::WithdrawalReversal(vault_id, withdrawal_id),
+            &record,
+        );
+
         let rollback = WithdrawalRollback {
             vault_id,
-            original_amount: rollback_amount,
+            original_amount: record.amount,
             rollback_amount,
             timestamp: now,
             reason,
         };
-
-        let token_client = token::Client::new(&env, &vault.token_address);
-        token_client.transfer(&caller, &env.current_contract_address(), &rollback_amount);
-
-        vault.balance += rollback_amount;
-        Self::save_vault(&env, vault_id, &vault);
 
         env.storage()
             .persistent()
@@ -675,6 +829,24 @@ impl TtlVaultContract {
 
     pub fn trigger_release_manual(env: Env, vault_id: u64) {
         Self::trigger_release_internal(env, vault_id, ReleaseTrigger::Manual);
+    }
+
+    /// Rejects a single payout that exceeds the vault's `spending_limit` (Issue #1053).
+    ///
+    /// The limit is a per-call cap: the immediate-release path pays at most the limit,
+    /// and the vesting, bonus and catch-up claims apply the same rule. Those claims
+    /// advance whole installments, so a payout that would exceed the limit is rejected
+    /// with `ContractError::SpendingLimitExceeded` instead of being partially paid. This
+    /// leaves the schedule untouched; the owner can raise or clear the limit with
+    /// `set_spending_limit`, and the claim then succeeds.
+    ///
+    /// # Errors
+    /// * `ContractError::SpendingLimitExceeded` - If `amount` is above `spending_limit`
+    fn ensure_within_spending_limit(vault: &Vault, amount: i128) -> Result<(), ContractError> {
+        match vault.spending_limit {
+            Some(limit) if amount > limit => Err(ContractError::SpendingLimitExceeded),
+            _ => Ok(()),
+        }
     }
 
     fn mark_release_attempted(env: &Env, vault_id: u64) {
@@ -973,29 +1145,33 @@ impl TtlVaultContract {
             // Calculate burn amount based on vault's burn_percentage (basis points)
             let burn_amount: i128 = (release_amount * vault.burn_percentage as i128) / 10_000;
             let net_amount: i128 = release_amount - burn_amount;
-            if burn_amount > 0 {
-                // Emit burn event; funds are effectively removed from circulation
-                env.events()
-                    .publish((BURN_EVENT_TOPIC, vault_id), burn_amount);
-            }
             if vault.beneficiaries.is_empty() {
                 crate::aml::require_compliant(&env, &vault.beneficiary);
+                // Issue #1054: the beneficiary receives the net amount only; the burn
+                // share is destroyed below rather than paid out.
                 token_client.transfer(
                     &env.current_contract_address(),
                     &vault.beneficiary,
-                    &release_amount,
+                    &net_amount,
                 );
                 env.events().publish(
                     (RELEASE_TOPIC,),
                     ReleaseEvent {
                         vault_id,
                         beneficiary: vault.beneficiary.clone(),
-                        amount: release_amount,
+                        amount: net_amount,
                     },
                 );
             } else {
                 // Distribute net amount among beneficiaries
                 Self::distribute_release_amount(&env, vault_id, &vault, net_amount, mode);
+            }
+            // Issue #1054: execute the burn only after the payout has succeeded, and
+            // emit its event only once the tokens have actually been burned.
+            if burn_amount > 0 {
+                token_client.burn(&env.current_contract_address(), &burn_amount);
+                env.events()
+                    .publish((BURN_EVENT_TOPIC, vault_id), burn_amount);
             }
 
             // Checks-Effects-Interactions: mutate vault state BEFORE external token transfer.

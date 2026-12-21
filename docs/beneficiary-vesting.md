@@ -70,6 +70,7 @@ pub fn claim_beneficiary_vesting(
 ```
 
 **Constraints:**
+- The `beneficiary` must authorise the call (`beneficiary.require_auth()`). Only the beneficiary can claim their own schedule; the vault owner or any other caller is rejected (Issue #1059)
 - Vault must be in `Released` status
 - A vesting schedule must be attached to this beneficiary
 - Current time must be past `start_time + cliff_period` (if cliff is set)
@@ -171,7 +172,7 @@ Each installment amount is calculated as:
 per_installment = total_amount / num_installments
 ```
 
-The **last installment** absorbs any remainder to ensure all funds are distributed.
+The **last installment** absorbs any remainder so the beneficiary receives exactly `total_amount` and never more. The final payout is never the whole vault balance; other beneficiaries' shares remain in the vault (Issue #1060).
 
 **Example:** 1,000,001 stroops over 3 installments:
 - Installment 1: 333,333
@@ -202,7 +203,7 @@ pub struct BeneficiaryVestingSchedule {
     pub interval: u64,               // seconds between installments
     pub num_installments: u32,       // total tranches
     pub claimed_installments: u32,   // already claimed
-    pub total_amount: i128,          // amount allocated at creation
+    pub total_amount: i128,          // beneficiary's allocation, fixed at creation (see below)
     pub cliff_period: u64,           // lock-up duration (0 = no cliff)
 }
 ```
@@ -218,7 +219,7 @@ pub struct BeneficiaryVestingSchedule {
 
 - **No Claim Authority**: Only the beneficiary themselves can claim (they have the funds once vault is released)
 - **Time-Based Release**: Relies on ledger timestamps for all timing
-- **Immutable Amounts**: Once set, `total_amount` is fixed to vault balance at that moment
+- **Immutable Amounts**: Once set, `total_amount` is fixed at creation. It is the beneficiary's own allocation: the full vault balance when the vault has no multi-beneficiary split and the beneficiary is the vault's primary beneficiary, their basis-point share of the balance when the vault has a split, and zero for addresses outside the vault's beneficiaries (Issue #1060)
 - **No Cliff Bypass**: Cliff periods are strictly enforced on every claim attempt
 
 ## Common Patterns

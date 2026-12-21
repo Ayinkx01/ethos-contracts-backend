@@ -77,13 +77,19 @@ INTEGRATION STEPS:
    }
    ```
 
-7. Flush logs periodically (e.g., in a background task):
+7. Flush logs periodically (e.g., in a supervised background task):
    ```rust
-   tokio::spawn(async move {
-       loop {
-           tokio::time::sleep(Duration::from_secs(5)).await;
-           logger.flush();
-           aggregator.flush_if_needed();
+   // Use the supervised-spawn helper so the task is restarted on exit and
+   // panics are logged with the task name and counted in a metric.
+   spawn_supervised("log_flush_task", move || {
+       let logger = logger.clone();
+       let aggregator = aggregator.clone();
+       async move {
+           loop {
+               tokio::time::sleep(Duration::from_secs(5)).await;
+               logger.flush();
+               aggregator.flush_if_needed();
+           }
        }
    });
    ```

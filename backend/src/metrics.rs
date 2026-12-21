@@ -3,6 +3,85 @@ use std::fmt::Write as _;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// Environment variable holding the bearer token required to scrape `/metrics`.
+pub const METRICS_AUTH_TOKEN_ENV: &str = "METRICS_AUTH_TOKEN";
+
+/// Constant-time byte comparison used to validate the metrics scrape token.
+///
+/// Returns `true` only when both slices have the same length and identical
+/// contents. The comparison time depends only on the length of the inputs, so
+/// it does not leak information about the token via timing side channels.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Extract the token from an `Authorization` header value.
+///
+/// Accepts both `Bearer <token>` (case-insensitive scheme) and a bare token.
+/// Returns `None` when the header is empty or malformed.
+pub fn extract_metrics_token(header_value: &str) -> Option<&str> {
+    let trimmed = header_value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let first = parts.next().unwrap_or("");
+    match parts.next() {
+        Some(rest) if first.eq_ignore_ascii_case("bearer") => {
+            let token = rest.trim();
+            if token.is_empty() {
+                None
+            } else {
+                Some(token)
+            }
+        }
+        Some(_) => None,
+        None => Some(first),
+    }
+}
+
+/// Decide whether a scrape request may access `/metrics`.
+///
+/// Access is granted when the request originates from a trusted internal
+/// caller (e.g. a loopback address or a request carrying the internal marker)
+/// or when it presents the configured scrape token. When no token is
+/// configured, only internal callers are allowed — unauthenticated external
+/// scrapes are always rejected.
+pub fn authorize_metrics_scrape(
+    configured_token: Option<&str>,
+    authorization_header: Option<&str>,
+    is_internal: bool,
+) -> bool {
+    if is_internal {
+        return true;
+    }
+    let Some(expected) = configured_token.filter(|t| !t.is_empty()) else {
+        return false;
+    };
+    let Some(header) = authorization_header else {
+        return false;
+    };
+    let Some(provided) = extract_metrics_token(header) else {
+        return false;
+    };
+    constant_time_eq(provided.as_bytes(), expected.as_bytes())
+}
+
+/// Read the configured metrics scrape token from the environment.
+pub fn metrics_auth_token_from_env() -> Option<String> {
+    std::env::var(METRICS_AUTH_TOKEN_ENV)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
 /// Default maximum number of distinct values allowed per metric label.
 pub const DEFAULT_LABEL_CARDINALITY_LIMIT: usize = 100;
 
@@ -429,5 +508,63 @@ mod tests {
         ));
         assert!(output.contains("# TYPE ethos_protocol_bluegreen_rollbacks_total counter"));
         assert!(output.contains("ethos_protocol_bluegreen_rollbacks_total{service=\"api\"} 2"));
+    }
+
+    #[test]
+    fn test_constant_time_eq() {
+        assert!(constant_time_eq(b"secret-token", b"secret-token"));
+        assert!(!constant_time_eq(b"secret-token", b"secret-tokeN"));
+        assert!(!constant_time_eq(b"secret-token", b"secret"));
+        assert!(!constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn test_extract_metrics_token() {
+        assert_eq!(extract_metrics_token("Bearer abc123"), Some("abc123"));
+        assert_eq!(extract_metrics_token("bearer   abc123  "), Some("abc123"));
+        assert_eq!(extract_metrics_token("abc123"), Some("abc123"));
+        assert_eq!(extract_metrics_token("Bearer "), None);
+        assert_eq!(extract_metrics_token("Basic abc123"), None);
+        assert_eq!(extract_metrics_token("   "), None);
+    }
+
+    #[test]
+    fn test_unauthenticated_scrape_is_rejected() {
+        // No token configured and no internal marker: reject.
+        assert!(!authorize_metrics_scrape(None, None, false));
+        // Token configured but no Authorization header: reject.
+        assert!(!authorize_metrics_scrape(Some("s3cr3t"), None, false));
+        // Wrong token: reject.
+        assert!(!authorize_metrics_scrape(
+            Some("s3cr3t"),
+            Some("Bearer wrong"),
+            false
+        ));
+        // Malformed header: reject.
+        assert!(!authorize_metrics_scrape(
+            Some("s3cr3t"),
+            Some("Basic s3cr3t"),
+            false
+        ));
+    }
+
+    #[test]
+    fn test_authenticated_scrape_is_allowed() {
+        assert!(authorize_metrics_scrape(
+            Some("s3cr3t"),
+            Some("Bearer s3cr3t"),
+            false
+        ));
+        assert!(authorize_metrics_scrape(
+            Some("s3cr3t"),
+            Some("s3cr3t"),
+            false
+        ));
+    }
+
+    #[test]
+    fn test_internal_scrape_is_allowed_without_token() {
+        assert!(authorize_metrics_scrape(None, None, true));
+        assert!(authorize_metrics_scrape(Some("s3cr3t"), None, true));
     }
 }

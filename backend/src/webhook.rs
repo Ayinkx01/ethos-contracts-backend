@@ -267,8 +267,14 @@ pub fn deliver_event(
         let payload_clone = payload.clone();
         let state_clone = Arc::clone(&state);
 
-        tokio::spawn(async move {
-            attempt_delivery(&client, &registration, &payload_clone, &state_clone).await;
+        crate::task_supervisor::spawn_supervised("webhook_delivery", move || {
+            let client = client.clone();
+            let registration = registration.clone();
+            let payload_clone = payload_clone.clone();
+            let state_clone = Arc::clone(&state_clone);
+            async move {
+                attempt_delivery(&client, &registration, &payload_clone, &state_clone).await;
+            }
         });
     }
 }
