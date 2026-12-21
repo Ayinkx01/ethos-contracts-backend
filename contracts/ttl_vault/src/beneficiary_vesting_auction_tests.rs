@@ -324,6 +324,7 @@ fn test_place_auction_bid() {
     let bid_amount = 500_000i128;
     let desired_allocation = 5_000u32; // 50%
 
+    fund_bidder(&env, &client, vault_id, &bidder_a);
     let result =
         client.try_place_auction_bid(&vault_id, &bidder_a, &bid_amount, &desired_allocation);
 
@@ -354,6 +355,7 @@ fn test_auction_bid_requires_minimum() {
     let bidder = Address::generate(&env);
     let insufficient_bid = minimum_bid - 1;
 
+    fund_bidder(&env, &client, vault_id, &bidder);
     let result = client.try_place_auction_bid(&vault_id, &bidder, &insufficient_bid, &5_000u32);
 
     assert!(result.is_err());
@@ -379,6 +381,7 @@ fn test_auction_bid_outside_window() {
 
     // Try to bid before auction starts
     let bidder = Address::generate(&env);
+    fund_bidder(&env, &client, vault_id, &bidder);
     let result = client.try_place_auction_bid(&vault_id, &bidder, &500_000i128, &5_000u32);
 
     assert!(result.is_err());
@@ -408,9 +411,11 @@ fn test_finalize_auction_selects_winner() {
     let bidder_b = Address::generate(&env);
 
     // Bidder A: lower bid
+    fund_bidder(&env, &client, vault_id, &bidder_a);
     client.place_auction_bid(&vault_id, &bidder_a, &200_000i128, &3_000u32);
 
     // Bidder B: higher bid
+    fund_bidder(&env, &client, vault_id, &bidder_b);
     client.place_auction_bid(&vault_id, &bidder_b, &800_000i128, &7_000u32);
 
     // Move past auction end time
@@ -479,6 +484,7 @@ fn test_multiple_bids_in_auction() {
     for i in 0..3 {
         let bidder = Address::generate(&env);
         let bid_amount = 300_000i128 + (i as i128 * 100_000i128);
+        fund_bidder(&env, &client, vault_id, &bidder);
         client.place_auction_bid(&vault_id, &bidder, &bid_amount, &3_000u32);
     }
 
@@ -507,9 +513,22 @@ fn test_get_auction_bids() {
     env.ledger().set_timestamp(start_time + 10);
 
     let bidder = Address::generate(&env);
+    fund_bidder(&env, &client, vault_id, &bidder);
     client.place_auction_bid(&vault_id, &bidder, &500_000i128, &5_000u32);
 
     let bids = client.get_beneficiary_auction_bids(&vault_id);
     assert_eq!(bids.len(), 1);
     assert_eq!(bids.get(0).unwrap().bidder, bidder);
+}
+
+/// Mints enough of the vault's token to a bidder to cover any test bid, since
+/// `place_auction_bid` escrows the bid amount from the bidder.
+fn fund_bidder(
+    env: &Env,
+    client: &TtlVaultContractClient<'static>,
+    vault_id: u64,
+    bidder: &Address,
+) {
+    let token = client.get_vault(&vault_id).unwrap().token_address;
+    StellarAssetClient::new(env, &token).mint(bidder, &1_000_000_000_000i128);
 }

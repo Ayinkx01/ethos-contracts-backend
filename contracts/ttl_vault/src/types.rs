@@ -184,6 +184,11 @@ pub const WITHDRAWAL_APPROVAL_DENIED_TOPIC: Symbol = symbol_short!("wd_deny");
 // Issue #563: passkey recovery
 pub const PASSKEY_RECOVERY_INITIATED_TOPIC: Symbol = symbol_short!("pk_rec");
 pub const PASSKEY_RECOVERED_TOPIC: Symbol = symbol_short!("pk_rcvd");
+// Issue #1048: recovery cancellation and expiry
+pub const PASSKEY_RECOVERY_CANCELLED_TOPIC: Symbol = symbol_short!("pk_rcancl");
+pub const PASSKEY_RECOVERY_EXPIRED_TOPIC: Symbol = symbol_short!("pk_rexp");
+// Issue #1049: recovery threshold reached, passkey activation timelock started
+pub const PASSKEY_RECOVERY_PENDING_TOPIC: Symbol = symbol_short!("pk_rpend");
 // Issue #562: passkey compromise response
 pub const PASSKEY_LOCKOUT_TOPIC: Symbol = symbol_short!("pk_lock");
 pub const PASSKEY_UNLOCKED_TOPIC: Symbol = symbol_short!("pk_unlk");
@@ -321,6 +326,9 @@ pub const WITHDRAWAL_RATE_LIMITED_TOPIC: Symbol = symbol_short!("wd_rl");
 // Issue #576: Withdrawal Escrow
 pub const WITHDRAWAL_ESCROW_CREATED_TOPIC: Symbol = symbol_short!("wd_esc");
 pub const WITHDRAWAL_ESCROW_VERIFIED_TOPIC: Symbol = symbol_short!("wd_ver");
+// Issue #1051: reservations are released when an escrow is cancelled or expires.
+pub const WITHDRAWAL_ESCROW_CANCELLED_TOPIC: Symbol = symbol_short!("wd_can");
+pub const WITHDRAWAL_ESCROW_EXPIRED_TOPIC: Symbol = symbol_short!("wd_exp");
 
 // Vault Partial Liquidation Before Release (Ethos-Protocol);
 // Emits (vault_id, amount, ttl_remaining_before). The TTL is intentionally
@@ -349,7 +357,7 @@ pub const MAX_NOTES_LEN: u32 = 1024;
 /// Maximum length for custom metadata bytes (2KB) - Issue #378
 pub const MAX_CUSTOM_METADATA_LEN: u32 = 2048;
 
-#[contracttype(export = false)]
+#[contracttype]
 #[derive(Clone)]
 pub enum DataKey {
     Vault(u64),
@@ -521,6 +529,9 @@ pub enum DataKey {
     // Issue #563: passkey recovery
     PasskeyRecoveryRequest(u64),
     RecoveryContacts(u64),
+    // Issue #1049: recovered passkey waiting out its timelock, and the owner's delay setting
+    PendingPasskeyRecovery(u64),
+    RecoveryTimelock(u64),
     // Issue #561: passkey rotation enforcement
     PasskeyRotationPolicy(u64),
     // Issue #934: emergency vault recovery code (stores sha256 hash of the
@@ -871,15 +882,26 @@ pub struct WithdrawalProof {
 }
 
 /// Withdrawal escrow entry - Issue #576
+///
+/// The escrowed `amount` is debited from `vault.balance` when the escrow is created
+/// (Issue #1051), so it is reserved and cannot be withdrawn by any other path.
+/// It is returned to the balance by `cancel_withdrawal_escrow` or
+/// `expire_withdrawal_escrow`, or paid out by `verify_withdrawal_escrow`.
 #[contracttype]
 #[derive(Clone)]
 pub struct WithdrawalEscrow {
     pub vault_id: u64,
     pub amount: i128,
     pub timestamp: u64,
+    /// Ledger timestamp after which the escrow can no longer be verified and
+    /// may be expired to release its reservation.
+    pub expires_at: u64,
     pub beneficiary: Address,
     pub verified: bool,
 }
+
+/// Issue #1050: how long after a withdrawal it can be rolled back (1 hour).
+pub const WITHDRAWAL_ROLLBACK_WINDOW_SECONDS: u64 = 3_600;
 
 /// Withdrawal rollback entry - Issue #574
 #[contracttype]
@@ -934,7 +956,13 @@ pub struct Vault {
     pub max_deposit_amount: Option<i128>,
     /// Withdrawal approval threshold - Issue #404
     pub withdrawal_approval_threshold: Option<i128>,
-    /// Maximum amount releasable per trigger_release call - Issue #382
+    /// Maximum amount paid out by a single release or claim - Issue #382, Issue #1053.
+    ///
+    /// Applies to `trigger_release` (the immediate-release path pays at most the limit),
+    /// `claim_vested_installment`, `claim_with_bonus` (the bonus-inclusive payout) and
+    /// `claim_catchup_vesting`. Vesting claims advance whole installments, so a claim
+    /// whose payout would exceed the limit is rejected with `SpendingLimitExceeded`
+    /// and the schedule is left unchanged; raise or clear the limit to proceed.
     pub spending_limit: Option<i128>,
     /// Penalty in basis points deducted per missed check-in interval
     pub inactivity_penalty_bps: Option<u32>,
@@ -1697,12 +1725,34 @@ pub struct PasskeyLockout {
     pub failed_attempts: u32,
 }
 
+/// Issue #1048: how long a pending passkey recovery request stays approvable
+/// after it is initiated (7 days). After this, approvals are rejected and the
+/// request can be cleared with `expire_passkey_recovery`.
+pub const PASSKEY_RECOVERY_WINDOW_SECONDS: u64 = 604_800;
+
+/// Issue #1049: default delay between a recovery reaching its approval threshold
+/// and the recovered passkey being activated (24 hours).
+pub const DEFAULT_PASSKEY_RECOVERY_TIMELOCK_SECONDS: u64 = 86_400;
+/// Issue #1049: bounds on the owner-configurable recovery timelock (1 hour to 30 days).
+pub const MIN_PASSKEY_RECOVERY_TIMELOCK_SECONDS: u64 = 3_600;
+pub const MAX_PASSKEY_RECOVERY_TIMELOCK_SECONDS: u64 = 2_592_000;
+
+/// Issue #1049: a recovered passkey that is waiting out its timelock.
+#[contracttype]
+#[derive(Clone)]
+pub struct PendingPasskeyRecovery {
+    pub new_passkey_hash: BytesN<32>,
+    pub activates_at: u64,
+}
+
 /// Issue #563: Passkey Recovery
 #[contracttype]
 #[derive(Clone)]
 pub struct PasskeyRecoveryRequest {
     pub new_passkey_hash: BytesN<32>,
     pub initiated_at: u64,
+    /// Issue #1048: approvals are accepted only while `now <= expires_at`.
+    pub expires_at: u64,
     pub recovery_code: String,
     pub approved_contacts: Vec<Address>,
     pub required_contacts: u32,

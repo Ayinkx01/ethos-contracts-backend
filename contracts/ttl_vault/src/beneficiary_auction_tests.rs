@@ -51,17 +51,20 @@ fn test_auction_timing_validation() {
     // Before auction starts
     env.ledger().set_timestamp((start - 1) as u64);
     let bidder = Address::generate(&env);
+    fund_bidder(&env, &client, vault_id, &bidder);
     let result = client.try_place_auction_bid(&vault_id, &bidder, &500_000i128, &5_000u32);
     assert!(result.is_err()); // Should fail - auction hasn't started
 
     // During auction
     env.ledger().set_timestamp((start + 10) as u64);
+    fund_bidder(&env, &client, vault_id, &bidder);
     let result = client.try_place_auction_bid(&vault_id, &bidder, &500_000i128, &5_000u32);
     assert!(result.is_ok());
 
     // After auction ends
     env.ledger().set_timestamp((end + 1) as u64);
     let bidder2 = Address::generate(&env);
+    fund_bidder(&env, &client, vault_id, &bidder2);
     let result = client.try_place_auction_bid(&vault_id, &bidder2, &500_000i128, &5_000u32);
     assert!(result.is_err()); // Should fail - auction ended
 }
@@ -82,15 +85,18 @@ fn test_auction_minimum_bid_enforcement() {
     let bidder = Address::generate(&env);
 
     // Below minimum
+    fund_bidder(&env, &client, vault_id, &bidder);
     let result = client.try_place_auction_bid(&vault_id, &bidder, &(minimum_bid - 1), &5_000u32);
     assert!(result.is_err());
 
     // At minimum
+    fund_bidder(&env, &client, vault_id, &bidder);
     let result = client.try_place_auction_bid(&vault_id, &bidder, &minimum_bid, &5_000u32);
     assert!(result.is_ok());
 
     // Above minimum
     let bidder2 = Address::generate(&env);
+    fund_bidder(&env, &client, vault_id, &bidder2);
     let result =
         client.try_place_auction_bid(&vault_id, &bidder2, &(minimum_bid + 100_000), &5_000u32);
     assert!(result.is_ok());
@@ -112,8 +118,11 @@ fn test_auction_winner_selection() {
     let bidder2 = Address::generate(&env);
     let bidder3 = Address::generate(&env);
 
+    fund_bidder(&env, &client, vault_id, &bidder1);
     client.place_auction_bid(&vault_id, &bidder1, &200_000i128, &3_000u32);
+    fund_bidder(&env, &client, vault_id, &bidder2);
     client.place_auction_bid(&vault_id, &bidder2, &900_000i128, &7_000u32); // Highest
+    fund_bidder(&env, &client, vault_id, &bidder3);
     client.place_auction_bid(&vault_id, &bidder3, &400_000i128, &4_000u32);
 
     env.ledger().set_timestamp((end + 1) as u64);
@@ -157,6 +166,7 @@ fn test_auction_allocation_tracking() {
     env.ledger().set_timestamp((start + 10) as u64);
 
     let bidder = Address::generate(&env);
+    fund_bidder(&env, &client, vault_id, &bidder);
     client.place_auction_bid(&vault_id, &bidder, &500_000i128, &allocation);
 
     let auction = client.get_beneficiary_auction(&vault_id).unwrap();
@@ -210,6 +220,7 @@ fn test_auction_bid_ordering() {
     for i in 0..5 {
         let bidder = Address::generate(&env);
         let amount = 300_000i128 + (i as i128 * 100_000i128);
+        fund_bidder(&env, &client, vault_id, &bidder);
         client.place_auction_bid(&vault_id, &bidder, &amount, &2_000u32);
         bidders.push_back(bidder);
         bids.push_back(amount);
@@ -241,6 +252,7 @@ fn test_auction_bid_timestamp_recorded() {
     let bidder = Address::generate(&env);
     let bid_timestamp = (start + 10) as u64;
 
+    fund_bidder(&env, &client, vault_id, &bidder);
     client.place_auction_bid(&vault_id, &bidder, &500_000i128, &5_000u32);
 
     let auction = client.get_beneficiary_auction(&vault_id).unwrap();
@@ -264,7 +276,9 @@ fn test_auction_same_bidder_multiple_bids() {
     let bidder = Address::generate(&env);
 
     // Same bidder places multiple bids
+    fund_bidder(&env, &client, vault_id, &bidder);
     client.place_auction_bid(&vault_id, &bidder, &300_000i128, &3_000u32);
+    fund_bidder(&env, &client, vault_id, &bidder);
     client.place_auction_bid(&vault_id, &bidder, &700_000i128, &7_000u32); // Increase bid
 
     let auction = client.get_beneficiary_auction(&vault_id).unwrap();
@@ -293,6 +307,7 @@ fn test_auction_large_allocation_percentages() {
     env.ledger().set_timestamp((start + 10) as u64);
 
     let bidder = Address::generate(&env);
+    fund_bidder(&env, &client, vault_id, &bidder);
     let result = client.try_place_auction_bid(&vault_id, &bidder, &500_000i128, &10_000u32);
 
     assert!(result.is_ok());
@@ -344,6 +359,18 @@ fn test_auction_finalization_timing() {
     assert!(result.is_ok());
 }
 
+/// Mints enough of the vault's token to a bidder to cover any test bid, since
+/// `place_auction_bid` escrows the bid amount from the bidder.
+fn fund_bidder(
+    env: &Env,
+    client: &TtlVaultContractClient<'static>,
+    vault_id: u64,
+    bidder: &Address,
+) {
+    let token = client.get_vault(&vault_id).unwrap().token_address;
+    StellarAssetClient::new(env, &token).mint(bidder, &1_000_000_000_000i128);
+}
+
 // ========== Issue #1067: equal bids break ties toward the earliest bid ==========
 
 #[test]
@@ -362,8 +389,11 @@ fn test_auction_equal_bids_earliest_wins() {
     let late = Address::generate(&env);
     let lower = Address::generate(&env);
 
+    fund_bidder(&env, &client, vault_id, &early);
     client.place_auction_bid(&vault_id, &early, &900_000i128, &5_000u32);
+    fund_bidder(&env, &client, vault_id, &lower);
     client.place_auction_bid(&vault_id, &lower, &400_000i128, &5_000u32);
+    fund_bidder(&env, &client, vault_id, &late);
     client.place_auction_bid(&vault_id, &late, &900_000i128, &5_000u32);
 
     env.ledger().set_timestamp((end + 1) as u64);
@@ -387,6 +417,7 @@ fn test_auction_second_finalize_is_rejected() {
 
     env.ledger().set_timestamp((start + 10) as u64);
     let first = Address::generate(&env);
+    fund_bidder(&env, &client, vault_id, &first);
     client.place_auction_bid(&vault_id, &first, &500_000i128, &5_000u32);
 
     env.ledger().set_timestamp((end + 1) as u64);
@@ -452,6 +483,7 @@ fn test_auction_winner_takes_share_from_primary_beneficiary() {
 
     env.ledger().set_timestamp((start + 10) as u64);
     let winner = Address::generate(&env);
+    fund_bidder(&env, &client, vault_id, &winner);
     client.place_auction_bid(&vault_id, &winner, &500_000i128, &3_000u32);
 
     env.ledger().set_timestamp((end + 1) as u64);
@@ -500,6 +532,7 @@ fn test_auction_winner_scales_existing_split_and_gives_rounding_to_winner() {
 
     env.ledger().set_timestamp((start + 10) as u64);
     let winner = Address::generate(&env);
+    fund_bidder(&env, &client, vault_id, &winner);
     client.place_auction_bid(&vault_id, &winner, &500_000i128, &1_000u32);
 
     env.ledger().set_timestamp((end + 1) as u64);
@@ -546,6 +579,7 @@ fn test_auction_winner_already_beneficiary_is_merged() {
     client.create_beneficiary_auction(&vault_id, &owner, &start, &end, &2_000u32, &100_000i128);
 
     env.ledger().set_timestamp((start + 10) as u64);
+    fund_bidder(&env, &client, vault_id, &winner);
     client.place_auction_bid(&vault_id, &winner, &500_000i128, &2_000u32);
 
     env.ledger().set_timestamp((end + 1) as u64);
@@ -569,6 +603,7 @@ fn test_auction_full_allocation_replaces_split() {
 
     env.ledger().set_timestamp((start + 10) as u64);
     let winner = Address::generate(&env);
+    fund_bidder(&env, &client, vault_id, &winner);
     client.place_auction_bid(&vault_id, &winner, &500_000i128, &10_000u32);
 
     env.ledger().set_timestamp((end + 1) as u64);
@@ -624,6 +659,7 @@ fn test_auction_finalize_after_release_is_rejected() {
 
     env.ledger().set_timestamp((start + 10) as u64);
     let winner = Address::generate(&env);
+    fund_bidder(&env, &client, vault_id, &winner);
     client.place_auction_bid(&vault_id, &winner, &500_000i128, &3_000u32);
 
     // Release the vault (expiry) before the auction is finalised.
@@ -665,7 +701,9 @@ fn test_auction_bid_cap_rejects_bids_over_limit() {
     let b1 = Address::generate(&env);
     let b2 = Address::generate(&env);
     let b3 = Address::generate(&env);
+    fund_bidder(&env, &client, vault_id, &b1);
     client.place_auction_bid(&vault_id, &b1, &200_000i128, &3_000u32);
+    fund_bidder(&env, &client, vault_id, &b2);
     client.place_auction_bid(&vault_id, &b2, &900_000i128, &3_000u32);
 
     let err = client
@@ -694,7 +732,9 @@ fn test_auction_bid_cap_still_allows_finalization_with_highest_capped_bid() {
     let low = Address::generate(&env);
     let high = Address::generate(&env);
     let late_high = Address::generate(&env);
+    fund_bidder(&env, &client, vault_id, &low);
     client.place_auction_bid(&vault_id, &low, &200_000i128, &3_000u32);
+    fund_bidder(&env, &client, vault_id, &high);
     client.place_auction_bid(&vault_id, &high, &900_000i128, &3_000u32);
     assert!(client
         .try_place_auction_bid(&vault_id, &late_high, &9_000_000i128, &3_000u32)
@@ -723,7 +763,9 @@ fn test_auction_bid_cap_lowered_mid_auction_keeps_existing_bids() {
     env.ledger().set_timestamp((start + 10) as u64);
     let b1 = Address::generate(&env);
     let b2 = Address::generate(&env);
+    fund_bidder(&env, &client, vault_id, &b1);
     client.place_auction_bid(&vault_id, &b1, &200_000i128, &3_000u32);
+    fund_bidder(&env, &client, vault_id, &b2);
     client.place_auction_bid(&vault_id, &b2, &300_000i128, &3_000u32);
 
     // Lowering the cap below the current count only blocks new bids.
