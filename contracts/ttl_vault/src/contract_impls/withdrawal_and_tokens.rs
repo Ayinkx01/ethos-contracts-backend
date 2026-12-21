@@ -704,8 +704,19 @@ impl TtlVaultContract {
         let base_amount = if unlocked >= schedule.num_installments {
             vault.balance
         } else {
-            per_installment * claimable as i128
+            per_installment
+                .checked_mul(claimable as i128)
+                .ok_or(ContractError::InvalidAmount)?
         };
+
+        // Reject zero-value claims explicitly instead of emitting a claim event
+        // and transferring nothing (Issue #1062).
+        if vault.balance <= 0 {
+            return Err(ContractError::InsufficientBalance);
+        }
+        if base_amount <= 0 {
+            return Err(ContractError::InvalidAmount);
+        }
 
         // Determine if all claimable installments are on time.
         // An installment i (1-based from claimed+1) is on time if:
@@ -721,20 +732,26 @@ impl TtlVaultContract {
             }
         }
 
+        // Checked arithmetic so an overflow surfaces as a contract error rather
+        // than aborting the transaction (Issue #1061).
         let bonus = if all_on_time {
-            base_amount * bonus_cfg.bonus_bps as i128 / 10_000
+            base_amount
+                .checked_mul(bonus_cfg.bonus_bps as i128)
+                .map(|scaled| scaled / 10_000)
+                .ok_or(ContractError::InvalidAmount)?
         } else {
             0
         };
 
-        let total_amount = base_amount + bonus;
+        let total_amount = base_amount
+            .checked_add(bonus)
+            .ok_or(ContractError::InvalidAmount)?;
 
         if vault.balance < total_amount {
-            // If vault can't cover the bonus, pay base only
+            // If vault can't cover the bonus, pay base only. Both `base_amount`
+            // and `vault.balance` are positive (checked above), so `fallback` is
+            // always a positive payout (Issue #1062).
             let fallback = base_amount.min(vault.balance);
-            if vault.balance < fallback {
-                return Err(ContractError::InsufficientBalance);
-            }
             // Pay base without bonus
             let token_client = token::Client::new(&env, &vault.token_address);
             if vault.beneficiaries.is_empty() {
