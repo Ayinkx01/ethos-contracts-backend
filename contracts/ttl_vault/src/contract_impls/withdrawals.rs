@@ -522,6 +522,12 @@ impl TtlVaultContract {
     ///
     /// Only the vault owner can initiate a rollback within a certain time window.
     ///
+    /// Issue #1050: the rollback must be backed by a recorded withdrawal. It needs an
+    /// unconsumed withdrawal of at least `rollback_amount` made within the last
+    /// `WITHDRAWAL_ROLLBACK_WINDOW_SECONDS`. The tokens are transferred back from the
+    /// owner into the contract, and the withdrawal record is consumed, so it cannot back
+    /// a second rollback or a `reverse_withdrawal`.
+    ///
     /// # Arguments
     /// * `env` - The Soroban environment
     /// * `vault_id` - The vault ID
@@ -531,6 +537,12 @@ impl TtlVaultContract {
     ///
     /// # Returns
     /// `Ok(())` on success
+    ///
+    /// # Errors
+    /// * `ContractError::InvalidAmount` - If `rollback_amount` is not positive
+    /// * `ContractError::NotOwner` - If caller is not the vault owner
+    /// * `ContractError::Paused` - If the contract is paused
+    /// * `ContractError::NoRollbackableWithdrawal` - If no eligible withdrawal covers the amount
     pub fn rollback_withdrawal(
         env: Env,
         vault_id: u64,
@@ -548,17 +560,68 @@ impl TtlVaultContract {
             return Err(ContractError::NotOwner);
         }
 
+        if Self::load_paused(&env) {
+            return Err(ContractError::Paused);
+        }
+
+        // Issue #1050: a rollback must be backed by a recorded withdrawal. Find the newest
+        // unconsumed withdrawal inside the rollback window that covers `rollback_amount`.
+        // Records are written in time order, so the scan stops at the first one outside the window.
         let now = env.ledger().timestamp();
+        let next_id: u64 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::WithdrawalReversalCounter(vault_id))
+            .unwrap_or(0);
+        let mut backing: Option<(u64, WithdrawalReversal)> = None;
+        let mut id = next_id;
+        while id > 0 {
+            id -= 1;
+            let key = DataKey::WithdrawalReversal(vault_id, id);
+            let Some(record) = env
+                .storage()
+                .persistent()
+                .get::<DataKey, WithdrawalReversal>(&key)
+            else {
+                continue;
+            };
+            if now > record.withdrawn_at + WITHDRAWAL_ROLLBACK_WINDOW_SECONDS {
+                break;
+            }
+            if !record.reversed && record.amount >= rollback_amount {
+                backing = Some((id, record));
+                break;
+            }
+        }
+        let Some((withdrawal_id, mut record)) = backing else {
+            return Err(ContractError::NoRollbackableWithdrawal);
+        };
+
+        // Move the rolled-back tokens back into the contract, so the restored balance is
+        // backed by real funds rather than by the balance field alone.
+        let token_client = token::Client::new(&env, &vault.token_address);
+        token_client.transfer(
+            &vault.owner,
+            env.current_contract_address(),
+            &rollback_amount,
+        );
+
+        // Restore from the record, then consume it so it cannot back another rollback or reversal.
+        vault.balance += rollback_amount;
+        Self::save_vault(&env, vault_id, &vault);
+        record.reversed = true;
+        env.storage().persistent().set(
+            &DataKey::WithdrawalReversal(vault_id, withdrawal_id),
+            &record,
+        );
+
         let rollback = WithdrawalRollback {
             vault_id,
-            original_amount: rollback_amount,
+            original_amount: record.amount,
             rollback_amount,
             timestamp: now,
             reason,
         };
-
-        vault.balance += rollback_amount;
-        Self::save_vault(&env, vault_id, &vault);
 
         env.storage()
             .persistent()

@@ -25,9 +25,8 @@ fn setup() -> Fixture {
     let admin = Address::generate(&env);
     let oracle = Address::generate(&env);
 
-    let contract_id = env.register_contract(None, ZkVerifierContract);
+    let contract_id = env.register(ZkVerifierContract, (&admin,));
     let client = ZkVerifierContractClient::new(&env, &contract_id);
-    client.initialize(&admin);
     client.register_oracle(&oracle);
     let client: ZkVerifierContractClient<'static> = unsafe { core::mem::transmute(client) };
 

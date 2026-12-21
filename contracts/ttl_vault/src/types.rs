@@ -184,6 +184,11 @@ pub const WITHDRAWAL_APPROVAL_DENIED_TOPIC: Symbol = symbol_short!("wd_deny");
 // Issue #563: passkey recovery
 pub const PASSKEY_RECOVERY_INITIATED_TOPIC: Symbol = symbol_short!("pk_rec");
 pub const PASSKEY_RECOVERED_TOPIC: Symbol = symbol_short!("pk_rcvd");
+// Issue #1048: recovery cancellation and expiry
+pub const PASSKEY_RECOVERY_CANCELLED_TOPIC: Symbol = symbol_short!("pk_rcancl");
+pub const PASSKEY_RECOVERY_EXPIRED_TOPIC: Symbol = symbol_short!("pk_rexp");
+// Issue #1049: recovery threshold reached, passkey activation timelock started
+pub const PASSKEY_RECOVERY_PENDING_TOPIC: Symbol = symbol_short!("pk_rpend");
 // Issue #562: passkey compromise response
 pub const PASSKEY_LOCKOUT_TOPIC: Symbol = symbol_short!("pk_lock");
 pub const PASSKEY_UNLOCKED_TOPIC: Symbol = symbol_short!("pk_unlk");
@@ -522,6 +527,9 @@ pub enum DataKey {
     // Issue #563: passkey recovery
     PasskeyRecoveryRequest(u64),
     RecoveryContacts(u64),
+    // Issue #1049: recovered passkey waiting out its timelock, and the owner's delay setting
+    PendingPasskeyRecovery(u64),
+    RecoveryTimelock(u64),
     // Issue #561: passkey rotation enforcement
     PasskeyRotationPolicy(u64),
     // Issue #934: emergency vault recovery code (stores sha256 hash of the
@@ -889,6 +897,9 @@ pub struct WithdrawalEscrow {
     pub beneficiary: Address,
     pub verified: bool,
 }
+
+/// Issue #1050: how long after a withdrawal it can be rolled back (1 hour).
+pub const WITHDRAWAL_ROLLBACK_WINDOW_SECONDS: u64 = 3_600;
 
 /// Withdrawal rollback entry - Issue #574
 #[contracttype]
@@ -1708,12 +1719,34 @@ pub struct PasskeyLockout {
     pub failed_attempts: u32,
 }
 
+/// Issue #1048: how long a pending passkey recovery request stays approvable
+/// after it is initiated (7 days). After this, approvals are rejected and the
+/// request can be cleared with `expire_passkey_recovery`.
+pub const PASSKEY_RECOVERY_WINDOW_SECONDS: u64 = 604_800;
+
+/// Issue #1049: default delay between a recovery reaching its approval threshold
+/// and the recovered passkey being activated (24 hours).
+pub const DEFAULT_PASSKEY_RECOVERY_TIMELOCK_SECONDS: u64 = 86_400;
+/// Issue #1049: bounds on the owner-configurable recovery timelock (1 hour to 30 days).
+pub const MIN_PASSKEY_RECOVERY_TIMELOCK_SECONDS: u64 = 3_600;
+pub const MAX_PASSKEY_RECOVERY_TIMELOCK_SECONDS: u64 = 2_592_000;
+
+/// Issue #1049: a recovered passkey that is waiting out its timelock.
+#[contracttype]
+#[derive(Clone)]
+pub struct PendingPasskeyRecovery {
+    pub new_passkey_hash: BytesN<32>,
+    pub activates_at: u64,
+}
+
 /// Issue #563: Passkey Recovery
 #[contracttype]
 #[derive(Clone)]
 pub struct PasskeyRecoveryRequest {
     pub new_passkey_hash: BytesN<32>,
     pub initiated_at: u64,
+    /// Issue #1048: approvals are accepted only while `now <= expires_at`.
+    pub expires_at: u64,
     pub recovery_code: String,
     pub approved_contacts: Vec<Address>,
     pub required_contacts: u32,

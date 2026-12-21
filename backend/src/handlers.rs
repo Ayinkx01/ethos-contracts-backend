@@ -395,6 +395,8 @@ pub fn restore_vault_handler(
     backup_store: &BackupStore,
     request: &RestoreRequest,
 ) -> Result<Vault, String> {
+    validate_request_strings(request)?;
+
     let backup = get_backup(backup_store, &request.backup_id)
         .ok_or_else(|| "Backup not found".to_string())?;
 
@@ -496,6 +498,8 @@ pub fn share_vault_handler(
     vault_id: &str,
     request: ShareRequest,
 ) -> Result<VaultShare, String> {
+    validate_request_strings(&request)?;
+
     // Verify vault exists
     let vault = store
         .lock()
@@ -556,6 +560,8 @@ pub fn generate_share_token_handler(
     vault_id: &str,
     request: GenerateTokenRequest,
 ) -> Result<ShareTokenResponse, String> {
+    validate_request_strings(&request)?;
+
     let vault = store
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -642,6 +648,8 @@ pub fn revoke_share_token_handler(
     vault_id: &str,
     request: RevokeTokenRequest,
 ) -> Result<ShareToken, String> {
+    validate_request_strings(&request)?;
+
     let vault = store
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -800,6 +808,8 @@ pub fn set_notification_preferences_handler(
     vault_id: &str,
     request: NotificationPreferencesRequest,
 ) -> Result<VaultNotificationPreferences, String> {
+    validate_request_strings(&request)?;
+
     if request.channels.is_empty() {
         return Err("At least one notification channel is required".to_string());
     }
@@ -2471,6 +2481,60 @@ mod tests {
             query_cache.get(&QueryCacheKey::vault_summary("v1")).unwrap()["balance"],
             1500
         );
+    }
+
+    #[test]
+    fn test_request_string_length_limits_at_boundary() {
+        let store = create_vault_store();
+        let share_store = create_share_store();
+        let token_store = create_share_token_store();
+        let audit_store = create_audit_store();
+        store.lock().unwrap_or_else(|p| p.into_inner()).insert(
+            "v1".to_string(),
+            Vault {
+                id: "v1".to_string(),
+                owner: "owner1".to_string(),
+                beneficiary: "ben1".to_string(),
+                balance: 100,
+                check_in_interval: 86400,
+                last_check_in: Utc::now(),
+                created_at: Utc::now(),
+                status: VaultStatus::Active,
+                ttl_remaining: Some(86400),
+            },
+        );
+
+        // Exactly at the limit is accepted.
+        let at_limit = "a".repeat(MAX_SHARED_WITH_LEN);
+        let ok = share_vault_handler(
+            &store,
+            &share_store,
+            &token_store,
+            &audit_store,
+            "v1",
+            ShareRequest {
+                shared_with: at_limit,
+                permission: SharePermission::ViewOnly,
+            },
+        );
+        assert!(ok.is_ok());
+
+        // One character over the limit is rejected with a 422 naming the field.
+        let over_limit = "a".repeat(MAX_SHARED_WITH_LEN + 1);
+        let err = share_vault_handler(
+            &store,
+            &share_store,
+            &token_store,
+            &audit_store,
+            "v1",
+            ShareRequest {
+                shared_with: over_limit,
+                permission: SharePermission::ViewOnly,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("422"), "expected 422 in error: {err}");
+        assert!(err.contains("shared_with"), "expected field name: {err}");
     }
 
     #[test]

@@ -19,9 +19,8 @@ fn setup() -> (Env, ZkVerifierContractClient<'static>) {
     let env = Env::default();
     env.mock_all_auths();
     let admin = Address::generate(&env);
-    let id = env.register_contract(None, ZkVerifierContract);
+    let id = env.register(ZkVerifierContract, (&admin,));
     let client = ZkVerifierContractClient::new(&env, &id);
-    client.initialize(&admin);
     let client: ZkVerifierContractClient<'static> = unsafe { core::mem::transmute(client) };
     (env, client)
 }

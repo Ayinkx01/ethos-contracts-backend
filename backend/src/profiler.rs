@@ -226,7 +226,7 @@ impl ProfilerState {
                 }
             }
         }
-        findings.sort_by(|a, b| b.percent_change.partial_cmp(&a.percent_change).unwrap());
+        findings.sort_by(|a, b| b.percent_change.total_cmp(&a.percent_change));
         findings
     }
 
@@ -442,5 +442,34 @@ mod tests {
         state.note_overhead(1.0, 10.0);
         state.note_overhead(1.0, 10.0);
         assert!((state.current_overhead_pct() - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn detect_regressions_handles_nan_percent_change_without_panicking() {
+        let state = ProfilerState::new();
+        // Baseline of 10ms for "op.a" and a tiny baseline for "op.b".
+        state.record(sample("op.a", 10.0));
+        state.record(sample("op.b", 1e-300));
+        state.set_baseline_from_current();
+
+        // "op.a" regresses normally; "op.b" gets a NaN duration, which makes
+        // its percent_change NaN (0/0-style arithmetic) and would previously
+        // panic in partial_cmp().unwrap().
+        state.record(sample("op.a", 100.0));
+        state.record(sample("op.b", f64::NAN));
+
+        let findings = state.detect_regressions(20.0);
+        // Sorting must complete deterministically: NaN sorts last under
+        // total_cmp, so the finite regression comes first.
+        assert_eq!(findings.len(), 2);
+        assert_eq!(findings[0].operation, "op.a");
+        assert!(findings[0].percent_change.is_finite());
+        assert!(findings[1].percent_change.is_nan());
+
+        // Repeated calls yield the same order.
+        let again = state.detect_regressions(20.0);
+        let ops_first: Vec<_> = findings.iter().map(|f| f.operation.clone()).collect();
+        let ops_again: Vec<_> = again.iter().map(|f| f.operation.clone()).collect();
+        assert_eq!(ops_first, ops_again);
     }
 }
