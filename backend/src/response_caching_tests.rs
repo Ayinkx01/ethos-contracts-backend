@@ -4,6 +4,8 @@ mod tests {
     use std::time::Duration;
 
     use crate::cache::{VaultCache, CacheConfig};
+    #[allow(unused_imports)]
+    use crate::clock::Clock;
     use crate::cache_invalidation::CacheInvalidationStrategy;
     use crate::query_cache::QueryCache;
     use serde_json::json;

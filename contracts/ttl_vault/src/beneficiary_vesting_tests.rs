@@ -297,3 +297,99 @@ fn test_vesting_large_amounts() {
 
     assert_eq!(claimed, per_install);
 }
+
+// ========== Issue #1059: only the beneficiary may claim ==========
+
+#[test]
+fn test_claim_beneficiary_vesting_requires_beneficiary_auth() {
+    let (env, owner, beneficiary, vault_id, client) = setup_vesting();
+
+    client.set_beneficiary_vesting(
+        &vault_id,
+        &owner,
+        &beneficiary,
+        &100u64,
+        &1u64,
+        &1u32,
+        &0u64,
+    );
+    env.ledger().set_timestamp(100);
+    client.trigger_release(&vault_id);
+
+    // From here on no authorisation is pre-approved, so any `require_auth`
+    // (including the beneficiary's) must be satisfied explicitly.
+    env.set_auths(&[]);
+
+    let result = client.try_claim_beneficiary_vesting(&vault_id, &beneficiary);
+    assert!(
+        result.is_err(),
+        "claim without beneficiary authorisation must fail"
+    );
+
+    // The failed claim must not have moved any funds.
+    assert_eq!(client.get_vault(&vault_id).unwrap().balance, 4_000_000);
+}
+
+// ========== Issue #1060: final installment pays only the beneficiary's share ==========
+
+#[test]
+fn test_final_installment_pays_only_beneficiary_share() {
+    let (env, owner, _, vault_id, client) = setup_vesting();
+
+    let ben_a = Address::generate(&env);
+    let ben_b = Address::generate(&env);
+
+    // 50/50 split of the 4_000_000 stroop vault balance.
+    let mut split = soroban_sdk::Vec::new(&env);
+    split.push_back(crate::types::BeneficiaryEntry {
+        address: ben_a.clone(),
+        bps: 5_000,
+        minimum_threshold: 0,
+    });
+    split.push_back(crate::types::BeneficiaryEntry {
+        address: ben_b.clone(),
+        bps: 5_000,
+        minimum_threshold: 0,
+    });
+    client.set_beneficiaries(&vault_id, &owner, &split);
+
+    // Each allocation is 2_000_000 over 3 installments: 666_666, 666_666, 666_668.
+    client.set_beneficiary_vesting(&vault_id, &owner, &ben_a, &100u64, &1u64, &3u32, &0u64);
+    client.set_beneficiary_vesting(&vault_id, &owner, &ben_b, &100u64, &1u64, &3u32, &0u64);
+    assert_eq!(
+        client
+            .get_beneficiary_vesting(&vault_id, &ben_a)
+            .unwrap()
+            .total_amount,
+        2_000_000
+    );
+    assert_eq!(
+        client
+            .get_beneficiary_vesting(&vault_id, &ben_b)
+            .unwrap()
+            .total_amount,
+        2_000_000
+    );
+
+    env.ledger().set_timestamp(100);
+    client.trigger_release(&vault_id);
+
+    // Beneficiary A claims all of their installments, including the final one.
+    let mut a_total = 0i128;
+    for t in 100u64..=102 {
+        env.ledger().set_timestamp(t);
+        a_total += client.claim_beneficiary_vesting(&vault_id, &ben_a);
+    }
+    assert_eq!(a_total, 2_000_000);
+
+    // B's share must still be fully intact in the vault after A's final claim.
+    assert_eq!(client.get_vault(&vault_id).unwrap().balance, 2_000_000);
+
+    let mut b_total = 0i128;
+    for t in 100u64..=102 {
+        env.ledger().set_timestamp(t);
+        b_total += client.claim_beneficiary_vesting(&vault_id, &ben_b);
+    }
+    assert_eq!(b_total, 2_000_000);
+    assert_eq!(client.get_vault(&vault_id).unwrap().balance, 0);
+}

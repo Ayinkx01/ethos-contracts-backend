@@ -11,9 +11,8 @@ fn setup() -> (Env, Address, ZkVerifierContractClient<'static>) {
     let env = Env::default();
     env.mock_all_auths();
     let admin = Address::generate(&env);
-    let id = env.register_contract(None, ZkVerifierContract);
+    let id = env.register(ZkVerifierContract, (&admin,));
     let client = ZkVerifierContractClient::new(&env, &id);
-    client.initialize(&admin);
     let client: ZkVerifierContractClient<'static> = unsafe { core::mem::transmute(client) };
     (env, admin, client)
 }
@@ -127,18 +126,6 @@ fn test_register_and_is_oracle() {
     assert!(client.is_oracle(&oracle));
     client.revoke_oracle(&oracle);
     assert!(!client.is_oracle(&oracle));
-}
-
-#[test]
-#[should_panic(expected = "Error(Contract, #5)")]
-fn test_double_initialize_fails() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let admin = Address::generate(&env);
-    let id = env.register_contract(None, ZkVerifierContract);
-    let client = ZkVerifierContractClient::new(&env, &id);
-    client.initialize(&admin);
-    client.initialize(&admin);
 }
 
 // ── #817: Input size limit tests ──────────────────────────────────────────────

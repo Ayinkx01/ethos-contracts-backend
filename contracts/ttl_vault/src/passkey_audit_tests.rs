@@ -79,7 +79,7 @@ fn test_rotate_passkey_logs_remove_then_add_entries() {
     // legacy single-passkey data via a raw storage write (see
     // trigger_release_bench_tests.rs for this pattern).
     {
-        let mut vault = client.get_vault(&vault_id);
+        let mut vault = client.get_vault(&vault_id).unwrap();
         vault.passkey_hash = Some(Bytes::from_array(&env, &old_hash.to_array()));
         env.as_contract(&client.address, || {
             env.storage()
@@ -155,7 +155,7 @@ fn test_pk_audit_event_emitted() {
 
     client.add_passkey(&vault_id, &owner, &passkey_hash);
 
-    let found = env.events().all().iter().any(|e| {
+    let found = crate::test_event_support::events_all(&env).iter().any(|e| {
         let topics: soroban_sdk::Vec<soroban_sdk::Val> = e.1.clone().into_val(&env);
         topics
             .get(0)

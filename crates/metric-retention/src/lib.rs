@@ -19,6 +19,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+// `std::fmt::Write` is imported anonymously so `write!` can target `String`
+// buffers alongside the `std::io::Write` bound used by `JsonLinesArchive`.
 use std::fmt::Write as _;
 use std::io::{self, Write};
 
@@ -237,6 +239,7 @@ fn escape_json(input: &str) -> String {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             c if (c as u32) < 0x20 => {
+                // Writing to a `String` is infallible, so the result is discarded.
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
             c => out.push(c),

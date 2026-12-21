@@ -11,7 +11,7 @@ use soroban_sdk::{
 
 /// Returns true if any emitted event's first topic equals `topic`.
 fn saw_topic(env: &Env, topic: Symbol) -> bool {
-    env.events().all().iter().any(|e| {
+    crate::test_event_support::events_all(&env).iter().any(|e| {
         let topics: soroban_sdk::Vec<Val> = e.1.clone().into_val(env);
         topics
             .get(0)

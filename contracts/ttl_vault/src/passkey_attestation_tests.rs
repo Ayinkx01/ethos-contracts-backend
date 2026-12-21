@@ -50,7 +50,7 @@ fn test_vault_can_be_configured_with_minimum_attestation_level() {
     // Create vault with default configuration (should accept any attestation level)
     let vault_id = client.create_vault(&owner, &beneficiary, &1_000u64, &None);
 
-    let vault = client.get_vault(&vault_id);
+    let vault = client.get_vault(&vault_id).unwrap();
     // Verify vault was created successfully
     assert_eq!(vault.owner, owner);
     assert_eq!(vault.beneficiary, beneficiary);
@@ -69,7 +69,7 @@ fn test_platform_attestation_passkey_registration_accepted() {
     client.add_passkey(&vault_id, &owner, &passkey_hash);
 
     // Verify passkey was added
-    let vault = client.get_vault(&vault_id);
+    let vault = client.get_vault(&vault_id).unwrap();
     assert!(vault.passkeys.len() > 0, "passkey should be added to vault");
 }
 
@@ -83,7 +83,7 @@ fn test_hybrid_attestation_passkey_registration_accepted() {
     // Add passkey with hybrid attestation (combination of software and hardware)
     client.add_passkey(&vault_id, &owner, &passkey_hash);
 
-    let vault = client.get_vault(&vault_id);
+    let vault = client.get_vault(&vault_id).unwrap();
     assert!(
         vault.passkeys.len() > 0,
         "hybrid attestation passkey should be added"
@@ -120,7 +120,7 @@ fn test_multiple_passkeys_with_different_attestation_levels() {
     client.add_passkey(&vault_id, &owner, &hash_platform);
     client.add_passkey(&vault_id, &owner, &hash_hybrid);
 
-    let vault = client.get_vault(&vault_id);
+    let vault = client.get_vault(&vault_id).unwrap();
     assert_eq!(
         vault.passkeys.len(),
         2,
@@ -160,7 +160,7 @@ fn test_passkey_rotation_respects_minimum_attestation_level() {
 
     // Set up vault with existing passkey
     {
-        let mut vault = client.get_vault(&vault_id);
+        let mut vault = client.get_vault(&vault_id).unwrap();
         vault.passkey_hash = Some(alloc::vec::Vec::from(old_hash.to_array()).into());
         env.as_contract(&client.address, || {
             env.storage()
@@ -185,7 +185,7 @@ fn test_query_passkey_attestation_level() {
     client.add_passkey(&vault_id, &owner, &passkey_hash);
 
     // Verify passkey exists in vault
-    let vault = client.get_vault(&vault_id);
+    let vault = client.get_vault(&vault_id).unwrap();
     assert!(vault.passkeys.len() > 0, "passkey should exist");
 }
 
@@ -206,7 +206,7 @@ fn test_attestation_validation_prevents_downgrade_attacks() {
 
     // Both passkeys may coexist if implementation allows, but rotation
     // to weaker attestation should be blocked
-    let vault = client.get_vault(&vault_id);
+    let vault = client.get_vault(&vault_id).unwrap();
     assert!(vault.passkeys.len() >= 1, "vault should maintain security");
 }
 
@@ -224,7 +224,7 @@ fn test_attestation_strength_preserved_across_operations() {
     client.check_in(&vault_id, &owner, &passkey_hash, &0u64);
 
     // Verify passkey still exists with original strength
-    let vault = client.get_vault(&vault_id);
+    let vault = client.get_vault(&vault_id).unwrap();
     assert!(
         vault.passkeys.len() > 0,
         "passkey should be preserved after check-in"

@@ -1181,14 +1181,19 @@ impl NotificationService {
 
 // ── Background scheduler loop ────────────────────────────────────────────────
 
-/// Spawns a tokio task that flushes pending notifications and retries every `interval_secs`.
+/// Spawns a supervised tokio task that flushes pending notifications and retries
+/// every `interval_secs`. The task is named, panics are logged and counted, and
+/// the task is restarted if it exits (#1137).
 pub fn start_scheduler(service: Arc<NotificationService>, interval_secs: u64) {
-    tokio::spawn(async move {
-        let interval = std::time::Duration::from_secs(interval_secs);
-        loop {
-            tokio::time::sleep(interval).await;
-            service.flush_pending().await;
-            service.flush_retries().await;
+    crate::task_supervisor::spawn_supervised("notifications_scheduler", move || {
+        let service = Arc::clone(&service);
+        async move {
+            let interval = std::time::Duration::from_secs(interval_secs);
+            loop {
+                tokio::time::sleep(interval).await;
+                service.flush_pending().await;
+                service.flush_retries().await;
+            }
         }
     });
 }

@@ -184,6 +184,11 @@ pub const WITHDRAWAL_APPROVAL_DENIED_TOPIC: Symbol = symbol_short!("wd_deny");
 // Issue #563: passkey recovery
 pub const PASSKEY_RECOVERY_INITIATED_TOPIC: Symbol = symbol_short!("pk_rec");
 pub const PASSKEY_RECOVERED_TOPIC: Symbol = symbol_short!("pk_rcvd");
+// Issue #1048: recovery cancellation and expiry
+pub const PASSKEY_RECOVERY_CANCELLED_TOPIC: Symbol = symbol_short!("pk_rcancl");
+pub const PASSKEY_RECOVERY_EXPIRED_TOPIC: Symbol = symbol_short!("pk_rexp");
+// Issue #1049: recovery threshold reached, passkey activation timelock started
+pub const PASSKEY_RECOVERY_PENDING_TOPIC: Symbol = symbol_short!("pk_rpend");
 // Issue #562: passkey compromise response
 pub const PASSKEY_LOCKOUT_TOPIC: Symbol = symbol_short!("pk_lock");
 pub const PASSKEY_UNLOCKED_TOPIC: Symbol = symbol_short!("pk_unlk");
@@ -321,6 +326,9 @@ pub const WITHDRAWAL_RATE_LIMITED_TOPIC: Symbol = symbol_short!("wd_rl");
 // Issue #576: Withdrawal Escrow
 pub const WITHDRAWAL_ESCROW_CREATED_TOPIC: Symbol = symbol_short!("wd_esc");
 pub const WITHDRAWAL_ESCROW_VERIFIED_TOPIC: Symbol = symbol_short!("wd_ver");
+// Issue #1051: reservations are released when an escrow is cancelled or expires.
+pub const WITHDRAWAL_ESCROW_CANCELLED_TOPIC: Symbol = symbol_short!("wd_can");
+pub const WITHDRAWAL_ESCROW_EXPIRED_TOPIC: Symbol = symbol_short!("wd_exp");
 
 // Vault Partial Liquidation Before Release (Ethos-Protocol);
 // Emits (vault_id, amount, ttl_remaining_before). The TTL is intentionally
@@ -349,7 +357,7 @@ pub const MAX_NOTES_LEN: u32 = 1024;
 /// Maximum length for custom metadata bytes (2KB) - Issue #378
 pub const MAX_CUSTOM_METADATA_LEN: u32 = 2048;
 
-#[contracttype(export = false)]
+#[contracttype]
 #[derive(Clone)]
 pub enum DataKey {
     Vault(u64),
@@ -372,8 +380,6 @@ pub enum DataKey {
     CountdownFired(u64),
     TokenWhitelist(Address),
     WrappedToken(Address),
-    VaultMetadata(u64),
-    ParentVault(u64),
     VaultPasskeys(u64),
     BackupCodes(u64),
     BeneficiaryDelegate(u64),
@@ -403,8 +409,6 @@ pub enum DataKey {
     MultiSigConfig(u64),
     MultiSigProposal(u64, u64),
     MultiSigProposalCount(u64),
-    // Issue #400: pending threshold change (vault_id → PendingThresholdChange)
-    PendingMultiSigThreshold(u64),
     MetadataHistory(u64),
     CustomMetadataHistory(u64),
     OwnerVaultCount(Address),
@@ -412,8 +416,6 @@ pub enum DataKey {
     StateTransitionLog(u64),
     VaultSnapshot(u64, u64),
     VaultSnapshotTimestamps(u64),
-    // Issue #482: TTL prediction history
-    CheckInHistory(u64),
     // Issue #873: individual check-in history entry for paginated access
     CheckInEntry(u64, u32),
     // Issue #873: ring buffer head pointer for check-in history
@@ -421,8 +423,6 @@ pub enum DataKey {
     // Issue #873: number of check-in history entries
     CheckInHistoryLen(u64),
     CheckInStreak(u64),
-    // Issue #481: proof-of-work nonce
-    CheckInNonce(u64),
     // Issue #480: check-in delegates
     CheckInDelegates(u64),
     // Per-delegation nonce to prevent check-in replay attacks
@@ -432,8 +432,6 @@ pub enum DataKey {
     // Issue #499: beneficiary release votes
     ReleaseVotes(u64),
     ReleaseVoteThreshold(u64),
-    BeneficiaryIdentityOracle(u64),
-    BeneficiaryIdentityVerification(u64),
     BeneficiaryReleaseTriggers(u64),
     BeneficiaryTierThreshold(u64, Address),
     BeneficiaryStatusEntry(u64, Address),
@@ -477,14 +475,13 @@ pub enum DataKey {
     TokenRebalance(u64),
     // Issue #529: beneficiary pooling
     BeneficiaryPool(u64),
-    BeneficiaryPoolAlloc(u64),
     // Issue #525: beneficiary vesting schedules
     BeneficiaryVestingSchedule(u64, Address),
-    BeneficiaryVestingCount(u64),
     // Issue #527: beneficiary auctions
     BeneficiaryAuction(u64),
-    BeneficiaryAuctionBid(u64, Address),
     BeneficiaryAuctionCount,
+    /// Admin-configured cap on bids per beneficiary auction (Issue #1070).
+    MaxAuctionBids,
     // Issue #809: two-step protocol configuration
     PendingProtocolConfig,
     ProtocolConfigProposedAt,
@@ -519,6 +516,9 @@ pub enum DataKey {
     // Issue #563: passkey recovery
     PasskeyRecoveryRequest(u64),
     RecoveryContacts(u64),
+    // Issue #1049: recovered passkey waiting out its timelock, and the owner's delay setting
+    PendingPasskeyRecovery(u64),
+    RecoveryTimelock(u64),
     // Issue #561: passkey rotation enforcement
     PasskeyRotationPolicy(u64),
     // Issue #934: emergency vault recovery code (stores sha256 hash of the
@@ -558,33 +558,48 @@ pub enum DataKey {
     UpgradeManifest,
     UpgradeFunctionSignaturesHash,
     PendingUpgrade,
-
     // ── Issue #563: Cursor-based pagination ────────────────────────────────────
     // (No extra storage keys needed; pagination is computed from existing keys.)
+    // ── Issue #1072: pending admin transfer expiry ────────────────────────────
+    /// Ledger timestamp after which the pending admin proposal is stale
+    AdminTransferExpiresAt,
 
-    // ── Issue #562: Check-in batch accumulation ────────────────────────────────
-    /// Configurable interval (seconds) at which the backend flushes accumulated
-    /// batch check-ins.  Stored as a u64 in instance storage.
-    BatchFlushInterval,
-    /// Last timestamp at which a scheduled batch was flushed.
-    BatchLastFlush,
-
-    // ── Issue #561: Data Deduplication ────────────────────────────────────────
-    /// Global counter for vault config templates.
-    VaultConfigTemplateCount,
-    /// template_id → VaultConfigTemplate
-    VaultConfigTemplate(u64),
-    /// vault_id → template_id (0 if not using a template)
-    VaultTemplateRef(u64),
-
-    // ── Issue #560: Merkle tree for vault history ─────────────────────────────
-    /// vault_id, event_index → MerkleLeaf
-    MerkleLeaf(u64, u32),
-    /// vault_id → number of history leaves
-    MerkleLeafCount(u64),
-    /// vault_id → current Merkle root (BytesN<32>)
-    MerkleRoot(u64),
+    // ── Issue #1073: timelocked bridge registration ────────────────────────────
+    /// chain_id → bridge registration proposal awaiting its timelock
+    PendingBridge(u32),
 }
+
+/// Chain IDs for which a bridge may be registered (issue #1073).
+///
+/// Registration is restricted to this allowlist so a bridge cannot be bound to
+/// an arbitrary or mistyped chain ID. Changing the list requires a contract
+/// upgrade, which is itself governed by the upgrade timelock.
+pub const SUPPORTED_BRIDGE_CHAIN_IDS: [u32; 5] = [
+    1,     // Ethereum mainnet
+    10,    // Optimism
+    137,   // Polygon PoS
+    8453,  // Base
+    42161, // Arbitrum One
+];
+
+/// A bridge registration proposal waiting out the timelock — issue #1073.
+#[contracttype]
+#[derive(Clone)]
+pub struct PendingBridge {
+    /// The bridge that will become active once applied.
+    pub config: BridgeConfig,
+    /// Ledger timestamp at which the proposal was made.
+    pub proposed_at: u64,
+}
+
+/// Emitted when an admin transfer proposal is cancelled — issue #1072.
+pub const ADMIN_TRANSFER_CANCELLED_TOPIC: Symbol = symbol_short!("adm_canc");
+/// Emitted when a bridge registration is proposed — issue #1073.
+pub const BRIDGE_PROPOSED_TOPIC: Symbol = symbol_short!("br_prop");
+/// Emitted when a bridge registration is applied — issue #1073.
+pub const BRIDGE_APPLIED_TOPIC: Symbol = symbol_short!("br_appl");
+/// Emitted when a bridge registration proposal is cancelled — issue #1073.
+pub const BRIDGE_PROPOSAL_CANCELLED_TOPIC: Symbol = symbol_short!("br_canc");
 
 /// Check-in history entry for TTL prediction - Issue #482
 #[contracttype]
@@ -869,15 +884,26 @@ pub struct WithdrawalProof {
 }
 
 /// Withdrawal escrow entry - Issue #576
+///
+/// The escrowed `amount` is debited from `vault.balance` when the escrow is created
+/// (Issue #1051), so it is reserved and cannot be withdrawn by any other path.
+/// It is returned to the balance by `cancel_withdrawal_escrow` or
+/// `expire_withdrawal_escrow`, or paid out by `verify_withdrawal_escrow`.
 #[contracttype]
 #[derive(Clone)]
 pub struct WithdrawalEscrow {
     pub vault_id: u64,
     pub amount: i128,
     pub timestamp: u64,
+    /// Ledger timestamp after which the escrow can no longer be verified and
+    /// may be expired to release its reservation.
+    pub expires_at: u64,
     pub beneficiary: Address,
     pub verified: bool,
 }
+
+/// Issue #1050: how long after a withdrawal it can be rolled back (1 hour).
+pub const WITHDRAWAL_ROLLBACK_WINDOW_SECONDS: u64 = 3_600;
 
 /// Withdrawal rollback entry - Issue #574
 #[contracttype]
@@ -932,7 +958,13 @@ pub struct Vault {
     pub max_deposit_amount: Option<i128>,
     /// Withdrawal approval threshold - Issue #404
     pub withdrawal_approval_threshold: Option<i128>,
-    /// Maximum amount releasable per trigger_release call - Issue #382
+    /// Maximum amount paid out by a single release or claim - Issue #382, Issue #1053.
+    ///
+    /// Applies to `trigger_release` (the immediate-release path pays at most the limit),
+    /// `claim_vested_installment`, `claim_with_bonus` (the bonus-inclusive payout) and
+    /// `claim_catchup_vesting`. Vesting claims advance whole installments, so a claim
+    /// whose payout would exceed the limit is rejected with `SpendingLimitExceeded`
+    /// and the schedule is left unchanged; raise or clear the limit to proceed.
     pub spending_limit: Option<i128>,
     /// Penalty in basis points deducted per missed check-in interval
     pub inactivity_penalty_bps: Option<u32>,
@@ -1564,6 +1596,10 @@ pub const CLAIM_BENEFICIARY_VESTING_TOPIC: Symbol = symbol_short!("clm_bvst");
 pub const AUCTION_CREATED_TOPIC: Symbol = symbol_short!("auc_crt");
 pub const AUCTION_BID_TOPIC: Symbol = symbol_short!("auc_bid");
 pub const AUCTION_FINALIZED_TOPIC: Symbol = symbol_short!("auc_fin");
+pub const AUCTION_BID_CAP_TOPIC: Symbol = symbol_short!("auc_cap");
+
+/// Default maximum number of bids per beneficiary auction - Issue #1070.
+pub const DEFAULT_MAX_AUCTION_BIDS: u32 = 100;
 
 // Issue #809: two-step protocol configuration update
 pub const PROTOCOL_CONFIG_PROPOSED_TOPIC: Symbol = symbol_short!("pc_prop");
@@ -1691,12 +1727,34 @@ pub struct PasskeyLockout {
     pub failed_attempts: u32,
 }
 
+/// Issue #1048: how long a pending passkey recovery request stays approvable
+/// after it is initiated (7 days). After this, approvals are rejected and the
+/// request can be cleared with `expire_passkey_recovery`.
+pub const PASSKEY_RECOVERY_WINDOW_SECONDS: u64 = 604_800;
+
+/// Issue #1049: default delay between a recovery reaching its approval threshold
+/// and the recovered passkey being activated (24 hours).
+pub const DEFAULT_PASSKEY_RECOVERY_TIMELOCK_SECONDS: u64 = 86_400;
+/// Issue #1049: bounds on the owner-configurable recovery timelock (1 hour to 30 days).
+pub const MIN_PASSKEY_RECOVERY_TIMELOCK_SECONDS: u64 = 3_600;
+pub const MAX_PASSKEY_RECOVERY_TIMELOCK_SECONDS: u64 = 2_592_000;
+
+/// Issue #1049: a recovered passkey that is waiting out its timelock.
+#[contracttype]
+#[derive(Clone)]
+pub struct PendingPasskeyRecovery {
+    pub new_passkey_hash: BytesN<32>,
+    pub activates_at: u64,
+}
+
 /// Issue #563: Passkey Recovery
 #[contracttype]
 #[derive(Clone)]
 pub struct PasskeyRecoveryRequest {
     pub new_passkey_hash: BytesN<32>,
     pub initiated_at: u64,
+    /// Issue #1048: approvals are accepted only while `now <= expires_at`.
+    pub expires_at: u64,
     pub recovery_code: String,
     pub approved_contacts: Vec<Address>,
     pub required_contacts: u32,

@@ -1,5 +1,9 @@
+// Justification: this handler module intentionally re-exports the full db API surface
+// (stores, queries, and helpers) rather than enumerating dozens of items.
 #[allow(clippy::wildcard_imports)]
 use crate::db::*;
+// Justification: this handler module intentionally re-exports the full models API surface
+// (vault, share, notification, and analytics types) rather than enumerating dozens of items.
 #[allow(clippy::wildcard_imports)]
 use crate::models::*;
 use crate::query_cache::{QueryCache, QueryCacheKey};
@@ -287,10 +291,12 @@ pub fn get_vault_detail_analytics_handler(
         .filter(|e| matches!(e.event_type, EventType::CheckIn))
         .collect();
 
+    // Safe: `usize` -> `u64` is lossless on every supported platform (usize <= 64 bits).
     let total_check_ins = check_ins.len() as u64;
     let avg_interval = if total_check_ins > 1 {
         let first = check_ins.first().map_or(Utc::now(), |e| e.timestamp);
         let last = check_ins.last().map_or(Utc::now(), |e| e.timestamp);
+        // Safe: `.max(1)` guarantees a non-negative value, so the `i64` -> `u64` cast cannot wrap.
         let span_seconds = (last - first).num_seconds().max(1) as u64;
         span_seconds / (total_check_ins - 1).max(1)
     } else {
@@ -314,10 +320,12 @@ pub fn get_vault_detail_analytics_handler(
         .filter(|e| matches!(e.event_type, EventType::Withdrawal))
         .collect();
 
+    // Safe: `usize` -> `u64` is lossless on every supported platform (usize <= 64 bits).
     let withdrawal_count = withdrawals.len() as u64;
     let total_withdrawals: i128 = withdrawals
         .iter()
         .filter_map(|e| e.data.get("amount").and_then(serde_json::Value::as_i64))
+        // Safe: `i64` -> `i128` is a lossless widening conversion.
         .map(|v| v as i128)
         .sum();
 
@@ -395,6 +403,8 @@ pub fn restore_vault_handler(
     backup_store: &BackupStore,
     request: &RestoreRequest,
 ) -> Result<Vault, String> {
+    validate_request_strings(request)?;
+
     let backup = get_backup(backup_store, &request.backup_id)
         .ok_or_else(|| "Backup not found".to_string())?;
 
@@ -429,10 +439,13 @@ fn base64_encode(input: &[u8]) -> String {
     const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in input.chunks(3) {
+        // Safe: `u8` -> `u32` is a lossless widening conversion.
         let b0 = chunk[0] as u32;
         let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
         let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
         let combined = (b0 << 16) | (b1 << 8) | b2;
+        // Safe: the masked values are in 0..=63, so the `u32` -> `usize` cast is lossless
+        // and the index is always within `CHARS` (len 64).
         out.push(CHARS[((combined >> 18) & 0x3F) as usize] as char);
         out.push(CHARS[((combined >> 12) & 0x3F) as usize] as char);
         out.push(if chunk.len() > 1 {
@@ -452,12 +465,14 @@ fn base64_encode(input: &[u8]) -> String {
 fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
     fn val(c: u8) -> Result<u32, String> {
         match c {
+            // Safe: `u8` -> `u32` is a lossless widening conversion.
             b'A'..=b'Z' => Ok((c - b'A') as u32),
             b'a'..=b'z' => Ok((c - b'a' + 26) as u32),
             b'0'..=b'9' => Ok((c - b'0' + 52) as u32),
             b'+' => Ok(62),
             b'/' => Ok(63),
             b'=' => Ok(0),
+            // Safe: `u8` -> `char` is a lossless widening conversion.
             _ => Err(format!("Invalid base64 char: {}", c as char)),
         }
     }
@@ -472,6 +487,7 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
         let v2 = val(chunk[2])?;
         let v3 = val(chunk[3])?;
         let combined = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+        // Safe: the masked values are in 0..=255, so the `u32` -> `u8` cast is lossless.
         out.push(((combined >> 16) & 0xFF) as u8);
         if chunk[2] != b'=' {
             out.push(((combined >> 8) & 0xFF) as u8);
@@ -496,6 +512,8 @@ pub fn share_vault_handler(
     vault_id: &str,
     request: ShareRequest,
 ) -> Result<VaultShare, String> {
+    validate_request_strings(&request)?;
+
     // Verify vault exists
     let vault = store
         .lock()
@@ -556,6 +574,8 @@ pub fn generate_share_token_handler(
     vault_id: &str,
     request: GenerateTokenRequest,
 ) -> Result<ShareTokenResponse, String> {
+    validate_request_strings(&request)?;
+
     let vault = store
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -642,6 +662,8 @@ pub fn revoke_share_token_handler(
     vault_id: &str,
     request: RevokeTokenRequest,
 ) -> Result<ShareToken, String> {
+    validate_request_strings(&request)?;
+
     let vault = store
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -800,6 +822,8 @@ pub fn set_notification_preferences_handler(
     vault_id: &str,
     request: NotificationPreferencesRequest,
 ) -> Result<VaultNotificationPreferences, String> {
+    validate_request_strings(&request)?;
+
     if request.channels.is_empty() {
         return Err("At least one notification channel is required".to_string());
     }
@@ -948,6 +972,7 @@ pub fn simulate_scenario(
             let safe_missed = missed_count.max(1);
             // After missing `safe_missed` check-ins the TTL has been running down
             // for `safe_missed * check_in_interval` additional seconds beyond the current TTL.
+            // Safe: `u32` -> `u64` is a lossless widening conversion.
             let extra_seconds = (safe_missed as u64).saturating_mul(check_in_interval);
             let total_seconds = ttl_remaining_secs.saturating_add(extra_seconds);
             let release_at = now + chrono::Duration::seconds(total_seconds.cast_signed());
@@ -996,6 +1021,7 @@ pub fn simulate_release_handler(
     let ttl_remaining_secs: u64 = match vault.ttl_remaining {
         Some(t) => t,
         None => {
+            // Safe: `.max(0)` guarantees a non-negative value, so the `i64` -> `u64` cast cannot wrap.
             let elapsed = now
                 .signed_duration_since(vault.last_check_in)
                 .num_seconds()
@@ -1240,6 +1266,7 @@ mod tests {
         assert_eq!(analytics.active_vaults, 0);
         // Exact: release_rate is a literal 0.0 when there are no vaults, not a
         // division result, so there's no floating-point precision to worry about.
+        // Justification: exact comparison against the literal 0.0 is intentional here.
         #[allow(clippy::float_cmp)]
         {
             assert_eq!(analytics.release_rate, 0.0);
@@ -2125,6 +2152,7 @@ mod tests {
         assert_eq!(analytics.withdrawal_trends.total_withdrawals, 500);
         // Exact: 500 / 1 withdrawal is exactly representable, not an
         // approximation, so strict float equality is safe here.
+        // Justification: exact comparison against the exactly representable 500.0 is intentional.
         #[allow(clippy::float_cmp)]
         {
             assert_eq!(analytics.withdrawal_trends.average_withdrawal_amount, 500.0);
@@ -2471,6 +2499,60 @@ mod tests {
             query_cache.get(&QueryCacheKey::vault_summary("v1")).unwrap()["balance"],
             1500
         );
+    }
+
+    #[test]
+    fn test_request_string_length_limits_at_boundary() {
+        let store = create_vault_store();
+        let share_store = create_share_store();
+        let token_store = create_share_token_store();
+        let audit_store = create_audit_store();
+        store.lock().unwrap_or_else(|p| p.into_inner()).insert(
+            "v1".to_string(),
+            Vault {
+                id: "v1".to_string(),
+                owner: "owner1".to_string(),
+                beneficiary: "ben1".to_string(),
+                balance: 100,
+                check_in_interval: 86400,
+                last_check_in: Utc::now(),
+                created_at: Utc::now(),
+                status: VaultStatus::Active,
+                ttl_remaining: Some(86400),
+            },
+        );
+
+        // Exactly at the limit is accepted.
+        let at_limit = "a".repeat(MAX_SHARED_WITH_LEN);
+        let ok = share_vault_handler(
+            &store,
+            &share_store,
+            &token_store,
+            &audit_store,
+            "v1",
+            ShareRequest {
+                shared_with: at_limit,
+                permission: SharePermission::ViewOnly,
+            },
+        );
+        assert!(ok.is_ok());
+
+        // One character over the limit is rejected with a 422 naming the field.
+        let over_limit = "a".repeat(MAX_SHARED_WITH_LEN + 1);
+        let err = share_vault_handler(
+            &store,
+            &share_store,
+            &token_store,
+            &audit_store,
+            "v1",
+            ShareRequest {
+                shared_with: over_limit,
+                permission: SharePermission::ViewOnly,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("422"), "expected 422 in error: {err}");
+        assert!(err.contains("shared_with"), "expected field name: {err}");
     }
 
     #[test]

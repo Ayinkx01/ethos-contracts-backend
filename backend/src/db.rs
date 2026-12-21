@@ -212,7 +212,10 @@ pub fn search_vaults(store: &VaultStore, query: &SearchQuery) -> SearchResult {
     let vaults = store.lock().unwrap_or_else(|p| p.into_inner());
     let page = query.page.unwrap_or(1);
     let limit = query.limit.unwrap_or(10);
-    let offset = ((page - 1) * limit) as usize;
+    // `page` and `limit` are `u32`; on 64-bit targets the product always fits
+    // in `usize`, and on 32-bit targets `usize::try_from` guards the overflow.
+    let offset = usize::try_from(u64::from(page.saturating_sub(1)) * u64::from(limit))
+        .unwrap_or(usize::MAX);
 
     let filtered: Vec<Vault> = vaults
         .values()
@@ -247,11 +250,11 @@ pub fn search_vaults(store: &VaultStore, query: &SearchQuery) -> SearchResult {
         .cloned()
         .collect();
 
-    let total = filtered.len() as u32;
+    let total = u32::try_from(filtered.len()).unwrap_or(u32::MAX);
     let paginated: Vec<Vault> = filtered
         .into_iter()
         .skip(offset)
-        .take(limit as usize)
+        .take(usize::try_from(limit).unwrap_or(usize::MAX))
         .collect();
 
     SearchResult {
@@ -720,6 +723,55 @@ fn vault_status_from_str(s: &str) -> crate::models::VaultStatus {
 /// notification subscriptions and audit rows survive restarts (#690).
 pub const DEFAULT_DB_PATH: &str = "/var/lib/ethos-protocol/ethos-protocol.db";
 
+/// Maximum length (in characters) accepted for a full-text search query (#1129).
+pub const MAX_SEARCH_QUERY_LEN: usize = 256;
+
+/// Maximum number of rows returned by a full-text search (#1129).
+pub const MAX_SEARCH_RESULTS: i64 = 100;
+
+/// Apply connection-level PRAGMAs to a freshly opened SQLite connection (#1130).
+///
+/// * `busy_timeout` makes concurrent readers/writers wait instead of failing
+///   immediately with `SQLITE_BUSY`.
+/// * `journal_mode = WAL` lets readers proceed while a writer is active.
+/// * `synchronous = NORMAL` is safe with WAL and reduces fsync overhead.
+fn configure_connection_pragmas(
+    conn: &Connection,
+    timeout: std::time::Duration,
+) -> Result<(), rusqlite::Error> {
+    let busy_ms = timeout.as_millis().min(i64::MAX as u128) as i64;
+    conn.busy_timeout(timeout)?;
+    conn.execute_batch(&format!(
+        "PRAGMA busy_timeout = {busy_ms};
+         PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;"
+    ))?;
+    Ok(())
+}
+
+/// Escape SQL `LIKE` wildcards (`\`, `%`, `_`) in user input and wrap the
+/// result in `%...%` for a substring match using `ESCAPE '\'` (#1129).
+pub fn escape_like_pattern(query: &str) -> String {
+    let mut escaped = String::with_capacity(query.len() + 2);
+    escaped.push('%');
+    for ch in query.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            other => escaped.push(other),
+        }
+    }
+    escaped.push('%');
+    escaped
+}
+
+/// Truncate a search query to at most [`MAX_SEARCH_QUERY_LEN`] characters (#1129).
+pub fn cap_search_query(query: &str) -> String {
+    query.chars().take(MAX_SEARCH_QUERY_LEN).collect()
+}
+
 /// Sentinel for an in-process SQLite database. Everything written to it is lost
 /// when the process exits.
 pub const EPHEMERAL_DB_PATH: &str = ":memory:";
@@ -883,6 +935,7 @@ impl Db {
         let timeout = std::time::Duration::from_secs(u64::from(config.timeout_secs));
         let target = resolve_target(path);
         let conn = open_writer(&target, timeout)?;
+        configure_connection_pragmas(&conn, timeout)?;
         let read_pool = ReadPool::new(
             &target,
             config.min as usize,
@@ -1524,6 +1577,32 @@ impl Db {
                     ON captcha_ip_events(occurred_at);
                 ",
             ),
+            (
+                "21",
+                r"
+                -- #1131: Leading-column indexes on vault_id for tables that
+                -- previously had no index with vault_id as the leading column,
+                -- so per-vault lookups no longer scan the whole table.
+                CREATE INDEX IF NOT EXISTS idx_reminder_preferences_vault_id
+                    ON reminder_preferences(vault_id);
+                CREATE INDEX IF NOT EXISTS idx_ttl_insurance_policies_vault_id
+                    ON ttl_insurance_policies(vault_id);
+                CREATE INDEX IF NOT EXISTS idx_two_factor_config_vault_id
+                    ON two_factor_config(vault_id);
+                CREATE INDEX IF NOT EXISTS idx_vault_subscriptions_vault_id
+                    ON vault_subscriptions(vault_id);
+                CREATE INDEX IF NOT EXISTS idx_conflict_resolutions_vault_id
+                    ON conflict_resolutions(vault_id);
+                CREATE INDEX IF NOT EXISTS idx_full_text_search_index_vault_id
+                    ON full_text_search_index(vault_id);
+                CREATE INDEX IF NOT EXISTS idx_snapshots_vault_id
+                    ON snapshots(vault_id);
+                CREATE INDEX IF NOT EXISTS idx_vault_metadata_vault_id
+                    ON vault_metadata(vault_id);
+                CREATE INDEX IF NOT EXISTS idx_user_presence_vault_id
+                    ON user_presence(vault_id);
+                ",
+            ),
         ];
 
         for (version, sql) in MIGRATIONS {
@@ -1647,6 +1726,20 @@ impl Db {
                 DROP INDEX IF EXISTS idx_vaults_owner_status;
                 DROP INDEX IF EXISTS idx_vaults_status;
                 DROP INDEX IF EXISTS idx_vaults_owner;
+                ",
+            ),
+            (
+                "21",
+                r"
+                DROP INDEX IF EXISTS idx_user_presence_vault_id;
+                DROP INDEX IF EXISTS idx_vault_metadata_vault_id;
+                DROP INDEX IF EXISTS idx_snapshots_vault_id;
+                DROP INDEX IF EXISTS idx_full_text_search_index_vault_id;
+                DROP INDEX IF EXISTS idx_conflict_resolutions_vault_id;
+                DROP INDEX IF EXISTS idx_vault_subscriptions_vault_id;
+                DROP INDEX IF EXISTS idx_two_factor_config_vault_id;
+                DROP INDEX IF EXISTS idx_ttl_insurance_policies_vault_id;
+                DROP INDEX IF EXISTS idx_reminder_preferences_vault_id;
                 ",
             ),
         ];
@@ -2209,7 +2302,7 @@ impl Db {
             "DELETE FROM audit_logs WHERE timestamp < ?1",
             params![cutoff],
         )?;
-        Ok(count as u64)
+        Ok(u64::try_from(count).unwrap_or(u64::MAX))
     }
 
     /// Delete presence rows not seen within `inactive_secs` (#884).
@@ -2219,7 +2312,7 @@ impl Db {
             "DELETE FROM user_presence WHERE last_seen < ?1",
             params![cutoff],
         )?;
-        Ok(count as u64)
+        Ok(u64::try_from(count).unwrap_or(u64::MAX))
     }
 
     /// Delete operational transforms older than `retention_days` (#885).
@@ -2232,7 +2325,7 @@ impl Db {
             "DELETE FROM operational_transforms WHERE timestamp < ?1",
             params![cutoff],
         )?;
-        Ok(count as u64)
+        Ok(u64::try_from(count).unwrap_or(u64::MAX))
     }
 
     /// Remove a tenant and every row that references it, in one transaction (#886).
@@ -2245,7 +2338,7 @@ impl Db {
         tx.execute("DELETE FROM tenant_billing WHERE tenant_id = ?1", params![tenant_id])?;
         let count = tx.execute("DELETE FROM tenants WHERE id = ?1", params![tenant_id])?;
         tx.commit()?;
-        Ok(count as u64)
+        Ok(u64::try_from(count).unwrap_or(u64::MAX))
     }
 
     /// Disable an insurance policy so it drops out of enabled-policy scans (#887).
@@ -2287,6 +2380,8 @@ pub fn get_vault_cached(
 ///
 /// Returns `None` if the vault does not exist in the store. The nested
 /// `Option` mirrors `VaultCache::get_ttl_remaining` (see its doc comment).
+// Justification: the nested `Option` is part of the public cache API contract
+// (`Some(None)` means "vault exists but has no TTL"), so the lint is expected.
 #[allow(clippy::option_option)]
 pub fn get_ttl_remaining_cached(
     store: &VaultStore,
@@ -2335,7 +2430,7 @@ impl Db {
             "DELETE FROM idempotency_keys WHERE created_at < ?1",
             params![cutoff.to_rfc3339()],
         )?;
-        Ok(count as u64)
+        Ok(u64::try_from(count).unwrap_or(u64::MAX))
     }
 
     // ── #69: Multi-Tenancy Support ──────────────────────────────────────────
@@ -2441,7 +2536,7 @@ impl Db {
                 billing.monthly_charge.to_string(),
                 billing.billing_cycle_start.to_rfc3339(),
                 billing.billing_cycle_end.to_rfc3339(),
-                billing.total_vaults as i64,
+                i64::try_from(billing.total_vaults).unwrap_or(i64::MAX),
                 billing.status
             ],
         )?;
@@ -2483,10 +2578,10 @@ impl Db {
                 transform.vault_id,
                 transform.user_id,
                 transform.operation,
-                transform.position as i64,
+                i64::try_from(transform.position).unwrap_or(i64::MAX),
                 transform.content,
                 transform.timestamp.to_rfc3339(),
-                transform.version as i64
+                i64::try_from(transform.version).unwrap_or(i64::MAX)
             ],
         )?;
         Ok(())
@@ -2612,7 +2707,9 @@ impl Db {
                LIMIT ?2",
         )?;
         let search_pattern = format!("%{}%", query);
-        let iter = stmt.query_map(params![search_pattern, limit as i64], |r| {
+        let iter = stmt.query_map(
+            params![search_pattern, i64::try_from(limit).unwrap_or(i64::MAX)],
+            |r| {
             Ok(crate::models::FullTextSearchResult {
                 id: r.get(0)?,
                 vault_id: r.get(1)?,
@@ -2628,7 +2725,8 @@ impl Db {
                 relevance_score: 0.8,
                 matched_fields: vec!["title".to_string(), "content".to_string()],
             })
-        })?;
+            },
+        )?;
         let mut results = Vec::new();
         for r in iter {
             results.push(r?);
@@ -2672,7 +2770,7 @@ impl Db {
                 .query_map(params![vault_id, &facet_name], |r| {
                     Ok(crate::models::FacetValue {
                         value: r.get(0)?,
-                        count: r.get::<_, i64>(1)? as u32,
+                        count: u32::try_from(r.get::<_, i64>(1)?).unwrap_or(u32::MAX),
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -2703,7 +2801,7 @@ impl Db {
                 updated_at     = excluded.updated_at",
             params![
                 policy.data_type,
-                policy.retention_days as i64,
+                i64::try_from(policy.retention_days).unwrap_or(i64::MAX),
                 if policy.enabled { 1i64 } else { 0i64 },
                 policy.description,
                 policy.created_at.to_rfc3339(),
@@ -2755,7 +2853,7 @@ impl Db {
         let enabled_i: i64 = r.get(2)?;
         Ok(crate::models::DataRetentionPolicy {
             data_type: r.get(0)?,
-            retention_days: r.get::<_, i64>(1)? as u32,
+            retention_days: u32::try_from(r.get::<_, i64>(1)?).unwrap_or(u32::MAX),
             enabled: enabled_i != 0,
             description: r.get(3)?,
             created_at,
@@ -3781,12 +3879,40 @@ impl Db {
             };
             let enabled_i: i64 = r.get(1)?;
             Ok(crate::feature_flags::FlagVersionSnapshot {
-                version: r.get::<_, i64>(0)? as u32,
+                version: u32::try_from(r.get::<_, i64>(0)?).unwrap_or(u32::MAX),
                 enabled: enabled_i != 0,
-                rollout_percentage: r.get::<_, i64>(2)? as u8,
+                rollout_percentage: u8::try_from(r.get::<_, i64>(2)?).unwrap_or(u8::MAX),
                 updated_at,
                 updated_by: r.get(4)?,
             })
+        })?;
+        let mut out = Vec::new();
+        for item in iter {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    /// Full-text search over indexed vault titles and content (#1129).
+    ///
+    /// Wildcards in `query` are escaped so `%` and `_` match literally, the
+    /// query length is capped at [`MAX_SEARCH_QUERY_LEN`], and the number of
+    /// returned rows is capped at [`MAX_SEARCH_RESULTS`].
+    pub fn search_full_text(
+        &self,
+        query: &str,
+    ) -> Result<Vec<(String, String, String)>, rusqlite::Error> {
+        let capped = cap_search_query(query);
+        let pattern = escape_like_pattern(&capped);
+        let binding = self.reader();
+        let mut stmt = binding.prepare(
+            r"SELECT vault_id, title, content
+              FROM full_text_search_index
+              WHERE title LIKE ?1 ESCAPE '\' OR content LIKE ?1 ESCAPE '\'
+              LIMIT ?2",
+        )?;
+        let iter = stmt.query_map(params![pattern, MAX_SEARCH_RESULTS], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })?;
         let mut out = Vec::new();
         for item in iter {
@@ -4099,6 +4225,155 @@ mod tests {
     }
 
     #[test]
+    fn test_full_text_search_escapes_wildcards() {
+        let path = std::env::temp_dir().join(format!(
+            "ethos_fts_wildcards_{}.sqlite3",
+            uuid::Uuid::new_v4()
+        ));
+        let path_str = path.to_str().expect("path should be valid UTF-8");
+        let db = Db::open(path_str).expect("Db::open should succeed");
+        db.migrate().expect("migrate should succeed");
+
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = db.conn.lock().unwrap_or_else(|p| p.into_inner());
+            for (id, title, content) in [
+                ("1", "100% done", "literal percent"),
+                ("2", "1000 done", "no percent here"),
+                ("3", "snake_case", "literal underscore"),
+                ("4", "snakeXcase", "no underscore here"),
+            ] {
+                conn.execute(
+                    "INSERT INTO full_text_search_index (id, vault_id, title, content, created_at, indexed_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![id, format!("v{id}"), title, content, now, now],
+                )
+                .unwrap();
+            }
+        }
+
+        // `%` must match literally, not as a wildcard.
+        let percent = db.search_full_text("100%").expect("search should succeed");
+        assert_eq!(percent.len(), 1, "expected only the literal percent row");
+        assert_eq!(percent[0].0, "v1");
+
+        // `_` must match literally, not as a single-character wildcard.
+        let underscore = db.search_full_text("snake_case").expect("search should succeed");
+        assert_eq!(underscore.len(), 1, "expected only the literal underscore row");
+        assert_eq!(underscore[0].0, "v3");
+
+        // A bare `%` should not match every row.
+        let bare = db.search_full_text("%").expect("search should succeed");
+        assert_eq!(bare.len(), 1, "bare % should only match rows containing a literal %");
+
+        drop(db);
+        let _ = std::fs::remove_file(path_str);
+    }
+
+    #[test]
+    fn test_full_text_search_caps_query_length_and_results() {
+        assert_eq!(cap_search_query(&"a".repeat(1000)).chars().count(), MAX_SEARCH_QUERY_LEN);
+
+        let path = std::env::temp_dir().join(format!(
+            "ethos_fts_caps_{}.sqlite3",
+            uuid::Uuid::new_v4()
+        ));
+        let path_str = path.to_str().expect("path should be valid UTF-8");
+        let db = Db::open(path_str).expect("Db::open should succeed");
+        db.migrate().expect("migrate should succeed");
+
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = db.conn.lock().unwrap_or_else(|p| p.into_inner());
+            for i in 0..(MAX_SEARCH_RESULTS + 25) {
+                conn.execute(
+                    "INSERT INTO full_text_search_index (id, vault_id, title, content, created_at, indexed_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        i.to_string(),
+                        format!("v{i}"),
+                        format!("matchme {i}"),
+                        "content",
+                        now,
+                        now
+                    ],
+                )
+                .unwrap();
+            }
+        }
+
+        let results = db.search_full_text("matchme").expect("search should succeed");
+        assert_eq!(
+            results.len() as i64,
+            MAX_SEARCH_RESULTS,
+            "result size should be capped at MAX_SEARCH_RESULTS"
+        );
+
+        // An over-long query is truncated rather than rejected.
+        let long_query = format!("{}matchme", "x".repeat(MAX_SEARCH_QUERY_LEN + 50));
+        let capped = db.search_full_text(&long_query).expect("search should succeed");
+        assert!(capped.is_empty(), "truncated query should not match");
+
+        drop(db);
+        let _ = std::fs::remove_file(path_str);
+    }
+
+    #[test]
+    fn test_concurrent_readers_and_writers_no_busy_errors() {
+        let path = std::env::temp_dir().join(format!(
+            "ethos_concurrency_{}.sqlite3",
+            uuid::Uuid::new_v4()
+        ));
+        let path_str = path.to_str().expect("path should be valid UTF-8").to_string();
+
+        let db = Arc::new(Db::open(&path_str).expect("Db::open should succeed"));
+        db.migrate().expect("migrate should succeed");
+
+        // Verify WAL mode and busy_timeout were applied.
+        {
+            let conn = db.conn.lock().unwrap_or_else(|p| p.into_inner());
+            let journal_mode: String = conn
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .expect("journal_mode query should succeed");
+            assert_eq!(journal_mode.to_lowercase(), "wal");
+            let busy_timeout: i64 = conn
+                .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+                .expect("busy_timeout query should succeed");
+            assert!(busy_timeout > 0, "busy_timeout should be set");
+        }
+
+        let mut handles = Vec::new();
+        for t in 0..4 {
+            let db = Arc::clone(&db);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..25 {
+                    let mut vault = make_test_vault(&format!("w{t}-{i}"));
+                    vault.owner = format!("owner{t}");
+                    db.insert_vault(vault)
+                        .expect("concurrent insert should not fail with SQLITE_BUSY");
+                }
+            }));
+        }
+        for t in 0..4 {
+            let db = Arc::clone(&db);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..25 {
+                    let _ = db.get_vault(&format!("w{t}-{i}"));
+                    let _ = db.search_full_text("anything");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker thread should not panic");
+        }
+
+        drop(db);
+        let _ = std::fs::remove_file(&path_str);
+        let _ = std::fs::remove_file(format!("{path_str}-wal"));
+        let _ = std::fs::remove_file(format!("{path_str}-shm"));
+    }
+
+    #[test]
     fn test_reads_use_replica_and_fall_back_to_primary() {
         let primary_path = std::env::temp_dir().join(format!(
             "ethos_replica_primary_{}.sqlite3",
@@ -4248,5 +4523,55 @@ mod retention_tests {
         assert!(db.get_tenant("t1").unwrap().is_none());
         assert!(db.get_tenant_vaults("t1").unwrap().is_empty());
         assert_eq!(db.offboard_tenant("t1").unwrap(), 0);
+    }
+
+    #[test]
+    fn vault_id_indexes_exist_for_all_nine_tables() {
+        let db = open_db();
+        let conn = db.reader();
+        let expected = [
+            ("reminder_preferences", "idx_reminder_preferences_vault_id"),
+            ("ttl_insurance_policies", "idx_ttl_insurance_policies_vault_id"),
+            ("two_factor_config", "idx_two_factor_config_vault_id"),
+            ("vault_subscriptions", "idx_vault_subscriptions_vault_id"),
+            ("conflict_resolutions", "idx_conflict_resolutions_vault_id"),
+            ("full_text_search_index", "idx_full_text_search_index_vault_id"),
+            ("snapshots", "idx_snapshots_vault_id"),
+            ("vault_metadata", "idx_vault_metadata_vault_id"),
+            ("user_presence", "idx_user_presence_vault_id"),
+        ];
+        for (table, index) in expected {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    params![index],
+                    |_| Ok(true),
+                )
+                .unwrap_or(false);
+            assert!(exists, "missing index {index} on {table}");
+
+            // Confirm the index has vault_id as its leading column.
+            let mut stmt = conn
+                .prepare(&format!("PRAGMA index_info({index})"))
+                .expect("prepare index_info");
+            let leading: String = stmt
+                .query_row([], |r| r.get::<_, String>(2))
+                .expect("read leading index column");
+            assert_eq!(leading, "vault_id", "index {index} must lead with vault_id");
+
+            // Confirm the query planner uses the index for a per-vault lookup.
+            let mut plan_stmt = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN SELECT * FROM {table} WHERE vault_id = ?1"))
+                .expect("prepare explain query plan");
+            let plan: Vec<String> = plan_stmt
+                .query_map(params!["v1"], |r| r.get::<_, String>(3))
+                .expect("query plan")
+                .map(|r| r.expect("plan row"))
+                .collect();
+            assert!(
+                plan.iter().any(|p| p.contains(index)),
+                "query plan for {table} did not use {index}: {plan:?}"
+            );
+        }
     }
 }
