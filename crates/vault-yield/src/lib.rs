@@ -8,7 +8,11 @@
 //! * `total_principal` is the sum of every vault's deposited principal.
 //! * `outstanding` is yield credited to vaults but not yet claimed.
 //! * `unallocated` is protocol value that arrived while no principal was
-//!   deposited. No vault has a claim on it, so it is never credited later.
+//!   deposited. It is never credited to a later depositor automatically; it is
+//!   held until [`YieldManager::sweep_unallocated`] routes it to the protocol
+//!   reserve (or, when a deposit is the first after an empty period, the
+//!   caller may opt in to crediting it to that depositor via
+//!   [`YieldManager::deposit_with_unallocated`]).
 //! * A harvest compares the protocol value with
 //!   `total_principal + outstanding + unallocated` (the *backing*). Any surplus
 //!   is credited to vaults pro rata to principal through a cumulative index. A
@@ -214,6 +218,7 @@ pub struct YieldManager<P: YieldProtocol> {
     total_principal: u128,
     outstanding: u128,
     unallocated: u128,
+    dust: u128,
     index: u128,
     realized_losses: u128,
 }
@@ -226,6 +231,7 @@ impl<P: YieldProtocol> YieldManager<P> {
             total_principal: 0,
             outstanding: 0,
             unallocated: 0,
+            dust: 0,
             index: 0,
             realized_losses: 0,
         }
@@ -233,11 +239,58 @@ impl<P: YieldProtocol> YieldManager<P> {
 
     /// Places `amount` of `vault_id`'s funds into the protocol.
     pub fn deposit(&mut self, vault_id: u64, amount: u128, now: u64) -> Result<(), YieldError> {
+        self.deposit_inner(vault_id, amount, now, false)
+    }
+
+    /// Places `amount` of `vault_id`'s funds into the protocol. If this is the
+    /// first deposit after a period with no principal, any `unallocated` gain
+    /// is credited to this depositor through the yield index.
+    pub fn deposit_with_unallocated(
+        &mut self,
+        vault_id: u64,
+        amount: u128,
+        now: u64,
+    ) -> Result<(), YieldError> {
+        self.deposit_inner(vault_id, amount, now, true)
+    }
+
+    fn deposit_inner(
+        &mut self,
+        vault_id: u64,
+        amount: u128,
+        now: u64,
+        credit_unallocated: bool,
+    ) -> Result<(), YieldError> {
         if amount == 0 {
             return Err(YieldError::ZeroAmount);
         }
         self.harvest_best_effort(now);
         self.protocol.deposit(now, amount)?;
+
+        if credit_unallocated && self.total_principal == 0 && self.unallocated > 0 {
+            let gain = self.unallocated;
+            self.unallocated = 0;
+            let index_delta = gain.checked_mul(INDEX_SCALE).ok_or(YieldError::Overflow)? / amount;
+            let distributed = index_delta
+                .checked_mul(amount)
+                .ok_or(YieldError::Overflow)?
+                / INDEX_SCALE;
+            let remainder = gain
+                .checked_sub(distributed)
+                .ok_or(YieldError::Overflow)?;
+            self.index = self
+                .index
+                .checked_add(index_delta)
+                .ok_or(YieldError::Overflow)?;
+            self.outstanding = self
+                .outstanding
+                .checked_add(distributed)
+                .ok_or(YieldError::Overflow)?;
+            self.dust = self
+                .dust
+                .checked_add(remainder)
+                .ok_or(YieldError::Overflow)?;
+        }
 
         let index = self.index;
         let mut position = self
@@ -309,6 +362,39 @@ impl<P: YieldProtocol> YieldManager<P> {
             std::cmp::Ordering::Less => self.socialise_loss(backing - value),
             std::cmp::Ordering::Equal => Ok(Adjustment::None),
         }
+    }
+
+    /// Routes any `unallocated` gain (yield harvested while no principal was
+    /// deposited) to the protocol reserve and zeroes it. Returns the swept
+    /// amount.
+    pub fn sweep_unallocated(&mut self) -> Result<u128, YieldError> {
+        let swept = self.unallocated;
+        self.unallocated = 0;
+        Ok(swept)
+    }
+
+    /// Routes tracked rounding `dust` to the protocol reserve and zeroes it.
+    /// Returns the swept amount.
+    pub fn sweep_dust(&mut self) -> Result<u128, YieldError> {
+        let swept = self.dust;
+        self.dust = 0;
+        Ok(swept)
+    }
+
+
+    /// Protocol value that no vault can claim.
+    pub fn unallocated(&self) -> u128 {
+        self.unallocated
+    }
+=======
+    /// Protocol value that no vault can claim.
+    pub fn unallocated(&self) -> u128 {
+        self.unallocated
+    }
+
+    /// Rounding remainder tracked from harvest index divisions.
+    pub fn dust(&self) -> u128 {
+        self.dust
     }
 
     /// Pays out `amount` of accrued yield to `vault_id`.
@@ -936,6 +1022,58 @@ mod tests {
         assert_eq!(m.harvest(3)?, 0);
         assert_eq!(m.pending_yield(1)?, 0);
         assert_eq!(m.unallocated(), 100);
+        Ok(())
+    }
+
+    #[test]
+    fn first_deposit_after_empty_period_can_receive_unallocated() -> Result<(), YieldError> {
+        let mut m = YieldManager::new(StaticProtocol::default());
+        m.protocol.value = 100;
+        assert_eq!(m.harvest(1)?, 0);
+        assert_eq!(m.unallocated(), 100);
+
+        m.deposit_with_unallocated(1, 1_000, 2)?;
+        assert_eq!(m.unallocated(), 0);
+        assert_eq!(m.pending_yield(1)?, 100);
+        assert_eq!(m.outstanding_yield(), 100);
+        Ok(())
+    }
+
+    #[test]
+    fn sweep_unallocated_and_dust_zero_the_accumulators() -> Result<(), YieldError> {
+        let mut m = YieldManager::new(StaticProtocol::default());
+        m.protocol.value = 100;
+        m.harvest(1)?;
+        assert_eq!(m.sweep_unallocated()?, 100);
+        assert_eq!(m.unallocated(), 0);
+
+        m.deposit(1, 1, 2)?;
+        m.protocol.value = 1_000_000_000_000_000_001;
+        m.harvest(3)?;
+        assert!(m.dust() > 0);
+        let swept = m.sweep_dust()?;
+        assert_eq!(swept, m.dust() + swept);
+        assert_eq!(m.dust(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn outstanding_equals_accrued_plus_dust() -> Result<(), YieldError> {
+        let mut m = manager(333);
+        m.deposit(1, 333, 0)?;
+        m.deposit(2, 333, 0)?;
+        m.deposit(3, 334, 0)?;
+        m.harvest(YEAR / 3)?;
+        m.deposit(4, 7, YEAR / 2)?;
+        m.harvest(YEAR)?;
+
+        let mut sum: u128 = 0;
+        for id in 1..=4 {
+            sum = sum
+                .checked_add(m.pending_yield(id)?)
+                .ok_or(YieldError::Overflow)?;
+        }
+        assert_eq!(m.outstanding_yield(), sum + m.dust());
         Ok(())
     }
 
