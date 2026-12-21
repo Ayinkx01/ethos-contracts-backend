@@ -164,18 +164,24 @@ pub async fn list_dlq_entries(
 ) -> Result<Json<Vec<DlqEntry>>, ApiError> {
     authorize_admin(&headers)?;
 
+    let status_filter = match query.status.as_deref() {
+        None => None,
+        Some("pending") => Some(DlqStatus::Pending),
+        Some("replayed") => Some(DlqStatus::Replayed),
+        Some("replay_failed") => Some(DlqStatus::ReplayFailed),
+        Some(other) => {
+            return Err(ApiError::BadRequest(format!(
+                "invalid status filter '{other}'; expected one of: pending, replayed, replay_failed"
+            )))
+        }
+    };
+
     let store = state.store.lock().unwrap_or_else(|p| p.into_inner());
     let mut entries: Vec<DlqEntry> = store
         .values()
         .filter(|e| {
-            if let Some(ref status) = query.status {
-                let matches = match status.as_str() {
-                    "pending" => e.status == DlqStatus::Pending,
-                    "replayed" => e.status == DlqStatus::Replayed,
-                    "replay_failed" => e.status == DlqStatus::ReplayFailed,
-                    _ => true,
-                };
-                if !matches {
+            if let Some(ref status) = status_filter {
+                if &e.status != status {
                     return false;
                 }
             }
@@ -311,5 +317,33 @@ fn mark_status(state: &DlqState, id: &str, status: DlqStatus) {
         entry.status = status;
         entry.last_attempt_at = Utc::now();
         entry.attempts += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn list_dlq_entries_rejects_unknown_status_filter() {
+        let state = Arc::new(DlqState::new());
+        route_to_dlq(
+            &state,
+            "webhook:test",
+            Some("http://example.invalid/hook".to_string()),
+            serde_json::json!({ "hello": "world" }),
+            "connection refused",
+            3,
+        );
+
+        let query = ListDlqQuery {
+            status: Some("pendng".to_string()),
+            source: None,
+            limit: None,
+        };
+
+        let result = list_dlq_entries(State(state), Query(query), HeaderMap::new()).await;
+        let err = result.expect_err("unknown status filter should be rejected");
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
     }
 }
