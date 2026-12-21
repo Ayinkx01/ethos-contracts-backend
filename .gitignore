@@ -100,3 +100,6 @@ benches/results/
 secrets/
 private/
 .deploy-state/
+
+# proptest failure seeds written by local test runs
+contracts/ttl_vault/proptest-regressions/

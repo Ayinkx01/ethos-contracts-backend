@@ -294,7 +294,9 @@ impl CacheInvalidator {
 
                     if !dependents.is_empty() {
                         // Additional cache entries need invalidation.
-                        stats.cascade_invalidations += dependents.len() as u64;
+                        let cascade_count = u64::try_from(dependents.len())
+                            .expect("dependent cache key count fits in u64");
+                        stats.cascade_invalidations += cascade_count;
                     }
 
                     // Clear dependencies for this vault.

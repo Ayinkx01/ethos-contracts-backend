@@ -91,9 +91,7 @@ fn dec<T: TryFromVal<Env, Val>>(
     fields: &Vec<Bytes>,
     index: u32,
 ) -> Result<T, ContractError> {
-    let bytes = fields
-        .get(index)
-        .ok_or(ContractError::SnapshotCorrupted)?;
+    let bytes = fields.get(index).ok_or(ContractError::SnapshotCorrupted)?;
     T::from_xdr(env, &bytes).map_err(|_| ContractError::SnapshotCorrupted)
 }
 

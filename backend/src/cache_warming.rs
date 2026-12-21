@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::cache::VaultCache;
+use crate::clock::{Clock, SystemClock};
 use crate::db::VaultStore;
+use crate::error::AppError;
 
 /// Maximum number of access records to keep per vault for pattern analysis.
 const MAX_ACCESS_HISTORY: usize = 100;
@@ -165,6 +167,8 @@ pub struct CacheWarmer {
     /// Caps how many prefetches execute concurrently during a single
     /// `warm_cache` pass.
     max_concurrent_prefetches: usize,
+    /// Clock used for all time observations (injectable for tests).
+    clock: Arc<dyn Clock>,
 }
 
 #[derive(Debug, Default)]
@@ -204,10 +208,23 @@ impl CacheWarmer {
     /// Build a `CacheWarmer` with a custom cap on concurrent prefetch
     /// execution (see `max_concurrent_prefetches`).
     pub fn with_concurrency_limit(max_concurrent_prefetches: usize) -> Self {
+        Self::with_clock_and_concurrency_limit(
+            Arc::new(SystemClock::new()),
+            max_concurrent_prefetches,
+        )
+    }
+
+    /// Build a `CacheWarmer` with an injected clock and a custom cap on
+    /// concurrent prefetch execution.
+    pub fn with_clock_and_concurrency_limit(
+        clock: Arc<dyn Clock>,
+        max_concurrent_prefetches: usize,
+    ) -> Self {
         Self {
             patterns: Arc::new(Mutex::new(HashMap::new())),
             stats: Arc::new(Mutex::new(WarmerStats::default())),
             max_concurrent_prefetches: max_concurrent_prefetches.max(1),
+            clock,
         }
     }
 
@@ -218,7 +235,7 @@ impl CacheWarmer {
             .entry(vault_id.to_string())
             .or_insert_with(VaultAccessPattern::new);
 
-        pattern.record_access(Instant::now());
+        pattern.record_access(self.clock.now());
 
         let mut stats = self.stats.lock().unwrap_or_else(|p| p.into_inner());
         stats.total_accesses += 1;
@@ -227,7 +244,7 @@ impl CacheWarmer {
     /// Analyze patterns and return list of vault IDs that should be prefetched.
     pub fn predict_prefetch_targets(&self) -> Vec<String> {
         let patterns = self.patterns.lock().unwrap_or_else(|p| p.into_inner());
-        let now = Instant::now();
+        let now = self.clock.now();
 
         let mut candidates: Vec<(String, f64)> = patterns
             .iter()
@@ -243,7 +260,9 @@ impl CacheWarmer {
 
                 // Calculate confidence.
                 let confidence = pattern.prediction_confidence();
-                if confidence < MIN_PREFETCH_CONFIDENCE {
+                // Filter out NaN confidences so they can never reach the sort
+                // (and so they never trigger a prefetch).
+                if !confidence.is_finite() || confidence < MIN_PREFETCH_CONFIDENCE {
                     return None;
                 }
 
@@ -251,8 +270,9 @@ impl CacheWarmer {
             })
             .collect();
 
-        // Sort by confidence (highest first).
-        candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        // Sort by confidence (highest first). `total_cmp` is a total order and
+        // never panics, even if a NaN somehow slips through.
+        candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
 
         // Take top candidates up to batch limit.
         candidates
@@ -351,11 +371,17 @@ impl CacheWarmer {
             "Prefetch attempts that successfully warmed the cache",
             stats.successful_prefetches,
         );
+        let hit_rate_percent = (stats.prefetch_hit_rate() * 100.0).round();
+        let hit_rate_percent = if hit_rate_percent.is_finite() && hit_rate_percent >= 0.0 {
+            u64::try_from(hit_rate_percent).unwrap_or(u64::MAX)
+        } else {
+            0
+        };
         crate::metrics::push_gauge(
             &mut out,
             "ethos_protocol_cache_warmer_prefetch_hit_rate_percent",
             "Prefetch hit rate (successful / total attempts) as a percentage",
-            (stats.prefetch_hit_rate() * 100.0).round() as u64,
+            hit_rate_percent,
         );
         out
     }
@@ -493,9 +519,45 @@ mod tests {
         assert_eq!(result.vault_ids.len(), 2);
     }
 
+    #[test]
+    fn test_predict_prefetch_targets_handles_nan_confidence() {
+        let warmer = CacheWarmer::new();
+
+        // Insert a pattern whose confidence is NaN (e.g. via a NaN avg_interval)
+        // alongside a normal, high-confidence pattern.
+        {
+            let mut patterns = warmer.patterns.lock().unwrap_or_else(|p| p.into_inner());
+
+            let mut nan_pattern = VaultAccessPattern::new();
+            let now = Instant::now();
+            for i in 0..5 {
+                nan_pattern.record_access(now + Duration::from_secs(i * 60));
+            }
+            nan_pattern.avg_interval = Some(f64::NAN);
+            assert!(nan_pattern.prediction_confidence().is_nan());
+            patterns.insert("nan_vault".to_string(), nan_pattern);
+
+            let mut good_pattern = VaultAccessPattern::new();
+            for i in 0..5 {
+                good_pattern.record_access(now + Duration::from_secs(i * 60));
+            }
+            patterns.insert("good_vault".to_string(), good_pattern);
+        }
+
+        // Must not panic, and the NaN candidate must be excluded.
+        let targets = warmer.predict_prefetch_targets();
+        assert!(!targets.contains(&"nan_vault".to_string()));
+        assert!(targets.contains(&"good_vault".to_string()));
+
+        // Deterministic ordering across repeated calls.
+        let targets_again = warmer.predict_prefetch_targets();
+        assert_eq!(targets, targets_again);
+    }
+
     #[tokio::test]
     async fn test_warm_cache_skips_cached_vaults() {
-        let warmer = CacheWarmer::new();
+        let clock = Arc::new(crate::clock::ManualClock::new());
+        let warmer = CacheWarmer::with_clock_and_concurrency_limit(clock.clone(), 10);
         let cache = VaultCache::new();
         let vault_store = Arc::new(Mutex::new(HashMap::new()));
 
@@ -506,7 +568,7 @@ mod tests {
         {
             let mut patterns = warmer.patterns.lock().unwrap_or_else(|p| p.into_inner());
             let mut pattern = VaultAccessPattern::new();
-            let now = Instant::now();
+            let now = clock.now();
             for i in 0..5 {
                 pattern.record_access(now + Duration::from_secs(i * 60));
             }

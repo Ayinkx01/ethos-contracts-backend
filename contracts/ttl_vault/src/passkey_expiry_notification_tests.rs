@@ -40,7 +40,7 @@ fn setup() -> (
 /// Returns the `seconds_remaining` payload of the last `pk_expwrn` event for
 /// `passkey_hash`, if one was emitted.
 fn passkey_expiry_warning_seconds(env: &Env, passkey_hash: &BytesN<32>) -> Option<u64> {
-    let events = env.events().all();
+    let events = crate::test_event_support::events_all(&env);
     for e in events.iter() {
         let topics: soroban_sdk::Vec<Val> = e.1.clone().into_val(env);
         if let Some(Ok(sym)) = topics.get(0).map(|t| t.try_into_val(env)) {
@@ -70,7 +70,7 @@ fn test_ping_expiry_emits_warning_for_passkey_near_expiry() {
     let expires_at = now + 100;
     client.extend_passkey_expiry(&vault_id, &owner, &passkey_hash, &expires_at);
 
-    client.ping_expiry(&vault_id).unwrap();
+    client.ping_expiry(&vault_id);
 
     let seconds_remaining = passkey_expiry_warning_seconds(&env, &passkey_hash);
     assert_eq!(seconds_remaining, Some(100));
@@ -90,7 +90,7 @@ fn test_ping_expiry_no_warning_for_passkey_far_from_expiry() {
     let expires_at = now + EXPIRY_WARNING_THRESHOLD + 1_000;
     client.extend_passkey_expiry(&vault_id, &owner, &passkey_hash, &expires_at);
 
-    client.ping_expiry(&vault_id).unwrap();
+    client.ping_expiry(&vault_id);
 
     assert_eq!(passkey_expiry_warning_seconds(&env, &passkey_hash), None);
 }
@@ -108,7 +108,7 @@ fn test_ping_expiry_seconds_remaining_matches_expiry_delta() {
     let expires_at = now + 42_000;
     client.extend_passkey_expiry(&vault_id, &owner, &passkey_hash, &expires_at);
 
-    client.ping_expiry(&vault_id).unwrap();
+    client.ping_expiry(&vault_id);
 
     assert_eq!(
         passkey_expiry_warning_seconds(&env, &passkey_hash),
@@ -126,7 +126,7 @@ fn test_ping_expiry_does_not_warn_for_passkey_without_expiry_configured() {
     let passkey_hash = BytesN::<32>::from_array(&env, &[10u8; 32]);
     client.add_passkey(&vault_id, &owner, &passkey_hash);
 
-    client.ping_expiry(&vault_id).unwrap();
+    client.ping_expiry(&vault_id);
 
     assert_eq!(passkey_expiry_warning_seconds(&env, &passkey_hash), None);
 }

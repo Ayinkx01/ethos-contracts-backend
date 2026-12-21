@@ -6,11 +6,13 @@
 /// they can be incremented without holding the inner `Mutex`.
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::clock::{Clock, SystemClock};
 
 // ── Default TTL ───────────────────────────────────────────────────────────────
 
@@ -95,8 +97,8 @@ pub struct CachedResult {
 }
 
 impl CachedResult {
-    fn is_expired(&self) -> bool {
-        self.inserted_at.elapsed() >= self.ttl
+    fn is_expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.inserted_at) >= self.ttl
     }
 }
 
@@ -134,21 +136,28 @@ pub struct QueryCache {
     default_ttl: Duration,
     hit_count: AtomicU64,
     miss_count: AtomicU64,
+    clock: Arc<dyn Clock>,
 }
 
 impl QueryCache {
-    /// Create a new cache with the default 60-second TTL.
+    /// Create a new cache with the default 60-second TTL and the system clock.
     pub fn new() -> Self {
         Self::with_ttl(Duration::from_secs(DEFAULT_TTL_SECS))
     }
 
-    /// Create a cache with a custom TTL.
+    /// Create a cache with a custom TTL and the system clock.
     pub fn with_ttl(ttl: Duration) -> Self {
+        Self::with_ttl_and_clock(ttl, Arc::new(SystemClock))
+    }
+
+    /// Create a cache with a custom TTL and an injected clock.
+    pub fn with_ttl_and_clock(ttl: Duration, clock: Arc<dyn Clock>) -> Self {
         Self {
             inner: Mutex::new(HashMap::new()),
             default_ttl: ttl,
             hit_count: AtomicU64::new(0),
             miss_count: AtomicU64::new(0),
+            clock,
         }
     }
 
@@ -157,9 +166,10 @@ impl QueryCache {
     /// Returns `Some(value)` on a live hit, `None` on a miss or if the entry
     /// has expired. Expired entries are removed lazily on access.
     pub fn get(&self, key: &str) -> Option<Value> {
+        let now = self.clock.now();
         let mut map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         match map.get(key) {
-            Some(entry) if !entry.is_expired() => {
+            Some(entry) if !entry.is_expired(now) => {
                 let value = entry.value.clone();
                 drop(map);
                 self.hit_count.fetch_add(1, Ordering::Relaxed);
@@ -184,7 +194,7 @@ impl QueryCache {
     pub fn set(&self, key: &str, value: Value) {
         let entry = CachedResult {
             value,
-            inserted_at: Instant::now(),
+            inserted_at: self.clock.now(),
             ttl: self.default_ttl,
             query_key: key.to_string(),
         };
@@ -257,9 +267,10 @@ impl QueryCache {
 
     /// Return a point-in-time snapshot of cache statistics.
     pub fn stats(&self) -> CacheStats {
+        let now = self.clock.now();
         let map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let total_entries = map.len();
-        let expired_entries = map.values().filter(|e| e.is_expired()).count();
+        let expired_entries = map.values().filter(|e| e.is_expired(now)).count();
         let hit_count = self.hit_count.load(Ordering::Relaxed);
         let miss_count = self.miss_count.load(Ordering::Relaxed);
         CacheStats {
@@ -282,7 +293,14 @@ impl Default for QueryCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::FakeClock;
     use serde_json::json;
+
+    fn cache_with_fake_clock(ttl: Duration) -> (QueryCache, Arc<FakeClock>) {
+        let clock = Arc::new(FakeClock::new(Instant::now()));
+        let cache = QueryCache::with_ttl_and_clock(ttl, clock.clone());
+        (cache, clock)
+    }
 
     #[test]
     fn test_set_and_get_hit() {
@@ -304,9 +322,9 @@ mod tests {
 
     #[test]
     fn test_expired_entry_returns_none() {
-        let cache = QueryCache::with_ttl(Duration::from_millis(1));
+        let (cache, clock) = cache_with_fake_clock(Duration::from_millis(1));
         cache.set("k1", json!(1));
-        std::thread::sleep(Duration::from_millis(5));
+        clock.advance(Duration::from_millis(5));
         assert!(cache.get("k1").is_none());
         assert_eq!(cache.stats().miss_count, 1);
     }
@@ -342,10 +360,10 @@ mod tests {
 
     #[test]
     fn test_stats_expired_entries() {
-        let cache = QueryCache::with_ttl(Duration::from_millis(1));
+        let (cache, clock) = cache_with_fake_clock(Duration::from_millis(1));
         cache.set("k1", json!(1));
         cache.set("k2", json!(2));
-        std::thread::sleep(Duration::from_millis(5));
+        clock.advance(Duration::from_millis(5));
         let stats = cache.stats();
         assert_eq!(stats.total_entries, 2);
         assert_eq!(stats.expired_entries, 2);
