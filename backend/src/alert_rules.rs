@@ -30,7 +30,8 @@
 //! | CredentialLifecycleAnomaly   | > 10 errors / 15 min       |
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use axum::{
     extract::{Path, State},
@@ -39,7 +40,147 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
 use uuid::Uuid;
+
+// ── Shared HTTP client & delivery channel ─────────────────────────────────────
+
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(default)
+}
+
+/// Shared, timeout-bounded HTTP client used for all alert deliveries (#1123).
+pub fn shared_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        let connect_secs = env_u64("ALERT_HTTP_CONNECT_TIMEOUT_SECS", 5);
+        let request_secs = env_u64("ALERT_HTTP_TIMEOUT_SECS", 10);
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(connect_secs))
+            .timeout(Duration::from_secs(request_secs))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+/// A single HTTP alert delivery job.
+#[derive(Debug, Clone)]
+struct DeliveryJob {
+    channel: &'static str,
+    destination: String,
+    payload: serde_json::Value,
+}
+
+/// Global sender for the runtime-owned delivery channel (#1125).
+static DELIVERY_TX: OnceLock<mpsc::UnboundedSender<DeliveryJob>> = OnceLock::new();
+
+/// Undelivered alerts recorded for retry / dead-letter inspection.
+static UNDELIVERED: OnceLock<Mutex<Vec<serde_json::Value>>> = OnceLock::new();
+
+fn undelivered_store() -> &'static Mutex<Vec<serde_json::Value>> {
+    UNDELIVERED.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Record an alert that could not be delivered so it can be retried later.
+fn record_undelivered(job: &DeliveryJob, reason: &str) {
+    tracing::error!(
+        channel = job.channel,
+        reason,
+        "alert delivery failed — recording for retry"
+    );
+    let mut store = undelivered_store().lock().unwrap_or_else(|p| p.into_inner());
+    store.push(serde_json::json!({
+        "channel": job.channel,
+        "destination": job.destination,
+        "payload": job.payload,
+        "reason": reason,
+        "recorded_at": Utc::now().to_rfc3339(),
+    }));
+}
+
+/// Number of alerts currently recorded as undelivered (for tests / metrics).
+pub fn undelivered_count() -> usize {
+    undelivered_store().lock().unwrap_or_else(|p| p.into_inner()).len()
+}
+
+/// Drain recorded undelivered alerts (for tests / retry workers).
+pub fn take_undelivered() -> Vec<serde_json::Value> {
+    let mut store = undelivered_store().lock().unwrap_or_else(|p| p.into_inner());
+    std::mem::take(&mut *store)
+}
+
+/// Initialize the runtime-owned delivery channel and its consumer task.
+///
+/// Must be called from within a Tokio runtime at startup. Idempotent.
+pub fn init_delivery_worker() {
+    if DELIVERY_TX.get().is_some() {
+        return;
+    }
+    let (tx, mut rx) = mpsc::unbounded_channel::<DeliveryJob>();
+    if DELIVERY_TX.set(tx).is_err() {
+        return;
+    }
+    if tokio::runtime::Handle::try_current().is_ok() {
+        tokio::spawn(async move {
+            while let Some(job) = rx.recv().await {
+                deliver_job(job).await;
+            }
+        });
+    }
+}
+
+/// Perform the actual HTTP POST for a delivery job using the shared client.
+async fn deliver_job(job: DeliveryJob) {
+    let client = shared_http_client();
+    match client.post(&job.destination).json(&job.payload).send().await {
+        Ok(resp) if resp.status().is_success() => {
+            tracing::info!(channel = job.channel, "alert delivered");
+        }
+        Ok(resp) => {
+            record_undelivered(&job, &format!("rejected with status {}", resp.status()));
+        }
+        Err(err) => {
+            record_undelivered(&job, &err.without_url().to_string());
+        }
+    }
+}
+
+/// Default destinations for built-in rules, read from environment (#1124).
+fn default_destinations() -> Vec<String> {
+    let mut out = Vec::new();
+    for var in ["ALERT_DEFAULT_WEBHOOK_URL", "ALERT_DEFAULT_SLACK_WEBHOOK_URL"] {
+        if let Ok(val) = std::env::var(var) {
+            for part in val.split(',') {
+                let trimmed = part.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Validate that every rule has at least one destination (#1124).
+/// Logs a warning for any rule without destinations and returns the count.
+pub fn validate_rule_destinations(inner: &AlertRulesInner) -> usize {
+    let mut missing = 0;
+    for rule in inner.rules.values() {
+        if rule.destinations.is_empty() {
+            missing += 1;
+            tracing::warn!(
+                rule_id = %rule.id,
+                rule_name = %rule.name,
+                "alert rule has no configured destinations; alerts will not be delivered"
+            );
+        }
+    }
+    missing
+}
 
 // ── Domain types ──────────────────────────────────────────────────────────────
 
@@ -191,6 +332,7 @@ impl AlertRulesState {
         let mut inner = AlertRulesInner::default();
         // Seed with sensible default rules for the critical event types.
         seed_default_rules(&mut inner);
+        validate_rule_destinations(&inner);
         Self {
             store: Arc::new(Mutex::new(inner)),
         }
@@ -205,6 +347,7 @@ impl Default for AlertRulesState {
 
 /// Populate default alert rules covering all critical event types.
 fn seed_default_rules(inner: &mut AlertRulesInner) {
+    let destinations = default_destinations();
     let defaults: Vec<AlertRule> = vec![
         AlertRule {
             id: Uuid::new_v4().to_string(),
@@ -214,7 +357,7 @@ fn seed_default_rules(inner: &mut AlertRulesInner) {
             condition_description: "API error rate exceeds 5% over a 5-minute window".into(),
             thresholds: AlertThresholds::default(),
             channels: vec![AlertChannel::Slack, AlertChannel::Email],
-            destinations: vec![],
+            destinations: destinations.clone(),
             enabled: true,
             created_at: Utc::now(),
         },
@@ -226,7 +369,7 @@ fn seed_default_rules(inner: &mut AlertRulesInner) {
             condition_description: "An on-chain contract upgrade event was observed".into(),
             thresholds: AlertThresholds::default(),
             channels: vec![AlertChannel::Slack, AlertChannel::Log],
-            destinations: vec![],
+            destinations: destinations.clone(),
             enabled: true,
             created_at: Utc::now(),
         },
@@ -238,7 +381,7 @@ fn seed_default_rules(inner: &mut AlertRulesInner) {
             condition_description: "The ttl_vault contract is currently paused".into(),
             thresholds: AlertThresholds::default(),
             channels: vec![AlertChannel::Slack, AlertChannel::Email],
-            destinations: vec![],
+            destinations: destinations.clone(),
             enabled: true,
             created_at: Utc::now(),
         },
@@ -250,7 +393,7 @@ fn seed_default_rules(inner: &mut AlertRulesInner) {
             condition_description: "More than 10 vault releases observed in a single window".into(),
             thresholds: AlertThresholds::default(),
             channels: vec![AlertChannel::Slack],
-            destinations: vec![],
+            destinations: destinations.clone(),
             enabled: true,
             created_at: Utc::now(),
         },
@@ -262,7 +405,7 @@ fn seed_default_rules(inner: &mut AlertRulesInner) {
             condition_description: "p99 API latency exceeds 2000 ms".into(),
             thresholds: AlertThresholds::default(),
             channels: vec![AlertChannel::Slack],
-            destinations: vec![],
+            destinations: destinations.clone(),
             enabled: true,
             created_at: Utc::now(),
         },
@@ -274,7 +417,7 @@ fn seed_default_rules(inner: &mut AlertRulesInner) {
             condition_description: "A canary deployment was rolled back due to metric breach".into(),
             thresholds: AlertThresholds::default(),
             channels: vec![AlertChannel::Slack, AlertChannel::Email],
-            destinations: vec![],
+            destinations: destinations.clone(),
             enabled: true,
             created_at: Utc::now(),
         },
@@ -286,7 +429,7 @@ fn seed_default_rules(inner: &mut AlertRulesInner) {
             condition_description: "An automated deployment rollback was triggered".into(),
             thresholds: AlertThresholds::default(),
             channels: vec![AlertChannel::Slack, AlertChannel::Email],
-            destinations: vec![],
+            destinations: destinations.clone(),
             enabled: true,
             created_at: Utc::now(),
         },
@@ -301,7 +444,7 @@ fn seed_default_rules(inner: &mut AlertRulesInner) {
                 ..AlertThresholds::default()
             },
             channels: vec![AlertChannel::Slack],
-            destinations: vec![],
+            destinations: destinations.clone(),
             enabled: true,
             created_at: Utc::now(),
         },
@@ -487,34 +630,44 @@ fn dispatch_notification(channel: &AlertChannel, rule: &AlertRule, message: &str
 
 /// Posts the alert to each Slack or webhook destination (#892).
 ///
-/// Runs on the current Tokio runtime and never blocks the caller. Email has no
-/// provider in this codebase, so it stays log-only. Failures are logged, and
-/// the error text omits the URL because a webhook URL can carry a secret.
+/// Routes the payload through the runtime-owned delivery channel so it works
+/// from both async and blocking contexts (#1125). If the channel is not
+/// available (or the runtime is absent), the alert is recorded for retry.
+/// Email has no provider in this codebase, so it stays log-only.
 fn deliver_http(channel: &'static str, rule: &AlertRule, message: &str) {
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        tracing::error!(channel, rule_name = %rule.name, "no async runtime, alert not delivered");
-        return;
-    };
     let payload = serde_json::json!({
         "text": message,
         "rule": rule.name,
         "severity": format!("{:?}", rule.severity),
     });
+
     for destination in rule.destinations.clone() {
-        let payload = payload.clone();
-        handle.spawn(async move {
-            match reqwest::Client::new().post(&destination).json(&payload).send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    tracing::info!(channel, "alert delivered");
-                }
-                Ok(resp) => {
-                    tracing::error!(channel, status = %resp.status(), "alert delivery rejected");
-                }
-                Err(err) => {
-                    tracing::error!(channel, error = %err.without_url(), "alert delivery failed");
-                }
+        let job = DeliveryJob {
+            channel,
+            destination,
+            payload: payload.clone(),
+        };
+
+        if let Some(tx) = DELIVERY_TX.get() {
+            if tx.send(job.clone()).is_err() {
+                record_undelivered(&job, "delivery channel closed");
             }
-        });
+            continue;
+        }
+
+        // Channel not initialized yet: try to initialize it if a runtime exists.
+        if tokio::runtime::Handle::try_current().is_ok() {
+            init_delivery_worker();
+            if let Some(tx) = DELIVERY_TX.get() {
+                if tx.send(job.clone()).is_err() {
+                    record_undelivered(&job, "delivery channel closed");
+                }
+                continue;
+            }
+        }
+
+        // No runtime / no channel: record for retry instead of dropping.
+        record_undelivered(&job, "no async runtime or delivery channel available");
     }
 }
 
@@ -842,5 +995,75 @@ mod tests {
         )
         .await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn hung_destination_times_out() {
+        // Listener that accepts connections but never responds.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                match listener.accept().await {
+                    Ok((stream, _)) => held.push(stream),
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(200))
+            .build()
+            .unwrap();
+        let start = std::time::Instant::now();
+        let result = client
+            .post(format!("http://{addr}/hook"))
+            .json(&serde_json::json!({"text": "hi"}))
+            .send()
+            .await;
+        assert!(result.is_err(), "hung destination should time out");
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn default_rules_have_destinations() {
+        std::env::set_var("ALERT_DEFAULT_WEBHOOK_URL", "http://127.0.0.1:9/hook");
+        let state = AlertRulesState::new();
+        let store = state.store.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(!store.rules.is_empty());
+        for rule in store.rules.values() {
+            assert!(
+                !rule.destinations.is_empty(),
+                "rule {} has no destinations",
+                rule.name
+            );
+        }
+        std::env::remove_var("ALERT_DEFAULT_WEBHOOK_URL");
+    }
+
+    #[test]
+    fn delivery_from_blocking_thread_is_recorded_or_enqueued() {
+        let _ = take_undelivered();
+        let rule = AlertRule {
+            id: Uuid::new_v4().to_string(),
+            name: "BlockingThreadRule".into(),
+            event_type: CriticalEventType::HighErrorRate,
+            severity: AlertSeverity::Critical,
+            condition_description: "test".into(),
+            thresholds: AlertThresholds::default(),
+            channels: vec![AlertChannel::Webhook],
+            destinations: vec!["http://127.0.0.1:9/hook".into()],
+            enabled: true,
+            created_at: Utc::now(),
+        };
+        let handle = std::thread::spawn(move || {
+            deliver_http("webhook", &rule, "blocking thread alert");
+        });
+        handle.join().unwrap();
+        // Either enqueued to the runtime channel or recorded for retry; never dropped.
+        let recorded = undelivered_count();
+        let enqueued = DELIVERY_TX.get().is_some();
+        assert!(recorded > 0 || enqueued);
     }
 }

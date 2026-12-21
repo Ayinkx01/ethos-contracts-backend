@@ -12,9 +12,19 @@
 //!   SECONDS_PER_YEAR)`, rounded up so a non-zero coverage never costs nothing.
 //! * Each coverage tracks `remaining` (still payable) and `pending` (claimed but
 //!   not yet decided). A new claim may not exceed `remaining - pending`.
+//! * Every claim carries an evidence reference (a URI or content hash, at most
+//!   `MAX_EVIDENCE_LEN` bytes) so the admin can locate the material to review.
+//!   It is stored on the claim and emitted in the claim event.
 //! * Claims must be filed while coverage is in force. A payout is capped by
 //!   the reserve, so a claim can be partially paid. The unpaid part stays
 //!   payable under the same coverage until it expires.
+//! * Payout priority when the reserve is short (#1106): pro rata, not
+//!   first-come. An approved claim is paid `requested * reserve /
+//!   total_pending`, where `total_pending` is the sum of all claims still
+//!   pending, including this one. Every claim therefore receives the same
+//!   fraction of its request, regardless of the order it is decided in. When
+//!   the reserve covers all pending claims, each is paid in full. Rounding
+//!   down keeps the total paid within the reserve.
 //! * A new coverage may replace an old one only after the old one has expired
 //!   and no claim on it is pending. Its unpaid remainder is settled first: it is
 //!   released from liability and reported with an `ins_exp` event. `settle_expired`
@@ -29,13 +39,21 @@
 //!   `RESERVE_WITHDRAWAL_DELAY_SECS`, then executes it. The admin may cancel a
 //!   proposal in the meantime. The amount is checked against free reserve both
 //!   when proposed and when executed.
+//! * Each claim has a decision deadline of `CLAIM_DECISION_WINDOW_SECS` from
+//!   filing. After it passes the admin can no longer approve or reject the
+//!   claim, and must close it with `close_expired_claim`, which releases the
+//!   pending amount so the vault can be insured again.
 
 #![no_std]
 
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short, token,
-    Address, Env,
+    Address, Env, String,
 };
+
+/// Longest evidence reference accepted with a claim, in bytes. Evidence is a
+/// URI or a content hash that points at off-chain material, so it is short.
+pub const MAX_EVIDENCE_LEN: u32 = 256;
 
 /// Approximate ledger-independent year used for pro-rata premiums.
 const SECONDS_PER_YEAR: i128 = 365 * 86_400;
@@ -44,6 +62,12 @@ const BPS_DENOMINATOR: i128 = 10_000;
 pub const MAX_PREMIUM_RATE_BPS: u32 = 10_000;
 /// Seconds an admin reserve withdrawal must wait between proposal and execution.
 pub const RESERVE_WITHDRAWAL_DELAY_SECS: u64 = 2 * 86_400;
+/// How long the admin has to decide a claim after it is filed (30 days).
+pub const CLAIM_DECISION_WINDOW_SECS: u64 = 30 * 86_400;
+/// Longest coverage term that can be bought, in seconds (2 years). Premium
+/// grows linearly with duration, so an unbounded term would be priced without
+/// regard to the risk it covers. Longer terms are rejected as InvalidDuration.
+pub const MAX_COVERAGE_DURATION: u64 = 2 * 365 * 86_400;
 
 /// Persistent entries are refreshed when they have fewer than this many ledgers
 /// left, and extended to `TTL_EXTEND_TO` ledgers.
@@ -65,6 +89,7 @@ enum DataKey {
     NextClaimId,
     Coverage(u64),
     Claim(u64),
+    TotalPending,
 }
 
 /// An admin reserve withdrawal waiting for its timelock to expire.
@@ -101,6 +126,8 @@ pub enum ClaimStatus {
     Paid,
     PartiallyPaid,
     Rejected,
+    /// Not decided before `decide_by`; closed by the admin, nothing paid.
+    Expired,
 }
 
 #[contracttype]
@@ -113,6 +140,10 @@ pub struct Claim {
     pub paid: i128,
     pub status: ClaimStatus,
     pub filed_at: u64,
+    /// Last timestamp at which the admin may approve or reject this claim.
+    pub decide_by: u64,
+    /// Reference to the loss evidence, such as a URI or a content hash.
+    pub evidence: String,
 }
 
 #[contracterror]
@@ -132,13 +163,17 @@ pub enum InsuranceError {
     ClaimNotFound = 11,
     ClaimNotPending = 12,
     NotAdmin = 13,
-    InsufficientFreeReserve = 14,
-    InsufficientFunderBalance = 15,
-    NoPendingWithdrawal = 16,
-    PendingWithdrawalExists = 17,
-    TimelockActive = 18,
-    CoverageActive = 19,
-    ClaimPending = 20,
+    DecisionWindowClosed = 14,
+    DecisionWindowOpen = 15,
+    MissingEvidence = 16,
+    EvidenceTooLong = 17,
+    InsufficientFreeReserve = 18,
+    InsufficientFunderBalance = 19,
+    NoPendingWithdrawal = 20,
+    PendingWithdrawalExists = 21,
+    TimelockActive = 22,
+    CoverageActive = 23,
+    ClaimPending = 24,
 }
 
 #[contract]
@@ -152,16 +187,16 @@ impl InsurancePool {
         soroban_sdk::String::from_str(&env, env!("CARGO_PKG_VERSION"))
     }
 
-    /// One-time setup. `premium_rate_bps` is the annual premium rate in basis
+    /// Constructor, run atomically as part of deployment
+    /// (`stellar contract deploy ... -- --admin <ADDRESS> --token <ADDRESS>
+    /// --premium_rate_bps <BPS>`). The admin is therefore fixed in the same
+    /// transaction that creates the contract and cannot be claimed first by
+    /// another account. `premium_rate_bps` is the annual premium rate in basis
     /// points, for example 500 means 5% of coverage per year.
-    pub fn initialize(env: Env, admin: Address, token: Address, premium_rate_bps: u32) {
-        if env.storage().instance().has(&DataKey::Admin) {
-            panic_with_error!(&env, InsuranceError::AlreadyInitialized);
-        }
+    pub fn __constructor(env: Env, admin: Address, token: Address, premium_rate_bps: u32) {
         if premium_rate_bps > MAX_PREMIUM_RATE_BPS {
             panic_with_error!(&env, InsuranceError::InvalidRate);
         }
-        admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::Token, &token);
         env.storage()
@@ -332,7 +367,7 @@ impl InsurancePool {
         if coverage_amount <= 0 {
             return Err(InsuranceError::InvalidAmount);
         }
-        if duration_secs == 0 {
+        if !(1..=MAX_COVERAGE_DURATION).contains(&duration_secs) {
             return Err(InsuranceError::InvalidDuration);
         }
         Self::premium_for(&env, coverage_amount, duration_secs)
@@ -352,7 +387,7 @@ impl InsurancePool {
         if coverage_amount <= 0 {
             return Err(InsuranceError::InvalidAmount);
         }
-        if duration_secs == 0 {
+        if !(1..=MAX_COVERAGE_DURATION).contains(&duration_secs) {
             return Err(InsuranceError::InvalidDuration);
         }
         let now = env.ledger().timestamp();
@@ -398,10 +433,17 @@ impl InsurancePool {
         owner: Address,
         vault_id: u64,
         loss_amount: i128,
+        evidence: String,
     ) -> Result<u64, InsuranceError> {
         owner.require_auth();
         if loss_amount <= 0 {
             return Err(InsuranceError::InvalidAmount);
+        }
+        if evidence.is_empty() {
+            return Err(InsuranceError::MissingEvidence);
+        }
+        if evidence.len() > MAX_EVIDENCE_LEN {
+            return Err(InsuranceError::EvidenceTooLong);
         }
         let mut coverage =
             Self::read_coverage(&env, vault_id).ok_or(InsuranceError::CoverageNotFound)?;
@@ -421,6 +463,7 @@ impl InsurancePool {
         // Pending amounts stay inside `remaining`, so liability does not change here.
         coverage.pending += requested;
         Self::write_coverage(&env, vault_id, &coverage);
+        Self::add_total_pending(&env, requested);
 
         let id = Self::next_claim_id(&env);
         let claim = Claim {
@@ -431,17 +474,21 @@ impl InsurancePool {
             paid: 0,
             status: ClaimStatus::Pending,
             filed_at: now,
+            decide_by: now.saturating_add(CLAIM_DECISION_WINDOW_SECS),
+            evidence: evidence.clone(),
         };
         Self::write_claim(&env, id, &claim);
 
-        env.events()
-            .publish((symbol_short!("ins_clm"), id), (vault_id, requested));
+        env.events().publish(
+            (symbol_short!("ins_clm"), id),
+            (vault_id, requested, evidence),
+        );
         Ok(id)
     }
 
-    /// Admin only. Decides a pending claim. Approval pays the requested amount
-    /// up to the reserve balance. Rejection releases the pending amount.
-    /// Returns the amount paid.
+    /// Admin only. Decides a pending claim. Approval pays the claim's pro-rata
+    /// share of the reserve (see the module docs on payout priority). Rejection
+    /// releases the pending amount. Returns the amount paid.
     pub fn process_claim(
         env: Env,
         admin: Address,
@@ -453,9 +500,20 @@ impl InsurancePool {
         if claim.status != ClaimStatus::Pending {
             return Err(InsuranceError::ClaimNotPending);
         }
+        if env.ledger().timestamp() > claim.decide_by {
+            return Err(InsuranceError::DecisionWindowClosed);
+        }
         let mut coverage =
             Self::read_coverage(&env, claim.vault_id).ok_or(InsuranceError::CoverageNotFound)?;
+        // Work out the payout before any state changes, while every pending
+        // claim, including this one, still counts toward the total.
+        let payout = if approve {
+            Self::payout_share(&env, claim.requested)?
+        } else {
+            0
+        };
         coverage.pending -= claim.requested;
+        Self::sub_total_pending(&env, claim.requested);
 
         if !approve {
             claim.status = ClaimStatus::Rejected;
@@ -466,7 +524,6 @@ impl InsurancePool {
             return Ok(0);
         }
 
-        let payout = claim.requested.min(Self::reserve(&env));
         if payout > 0 {
             Self::push_tokens(&env, &claim.owner, payout);
             Self::sub_reserve(&env, payout);
@@ -501,6 +558,35 @@ impl InsurancePool {
             return Err(InsuranceError::ClaimPending);
         }
         Ok(Self::settle_remainder(&env, vault_id, &mut coverage))
+    }
+
+    /// Admin only. Closes a pending claim whose decision deadline has passed.
+    /// Releases its pending amount so the coverage can be claimed against again
+    /// and, once expired, replaced.
+    pub fn close_expired_claim(
+        env: Env,
+        admin: Address,
+        claim_id: u64,
+    ) -> Result<(), InsuranceError> {
+        Self::require_admin(&env, &admin)?;
+        let mut claim = Self::read_claim(&env, claim_id).ok_or(InsuranceError::ClaimNotFound)?;
+        if claim.status != ClaimStatus::Pending {
+            return Err(InsuranceError::ClaimNotPending);
+        }
+        if env.ledger().timestamp() <= claim.decide_by {
+            return Err(InsuranceError::DecisionWindowOpen);
+        }
+        let mut coverage =
+            Self::read_coverage(&env, claim.vault_id).ok_or(InsuranceError::CoverageNotFound)?;
+        coverage.pending -= claim.requested;
+        Self::sub_total_pending(&env, claim.requested);
+        claim.status = ClaimStatus::Expired;
+
+        Self::write_coverage(&env, claim.vault_id, &coverage);
+        Self::write_claim(&env, claim_id, &claim);
+        env.events()
+            .publish((symbol_short!("ins_exp"), claim_id), claim.vault_id);
+        Ok(())
     }
 
     /// Coverage held for `vault_id`, if any.
@@ -587,6 +673,44 @@ impl InsurancePool {
             .checked_add(amount)
             .unwrap_or_else(|| panic_with_error!(env, InsuranceError::InvalidAmount));
         env.storage().instance().set(&DataKey::Reserve, &next);
+    }
+
+    /// Sum of `requested` over all claims still pending.
+    fn total_pending(env: &Env) -> i128 {
+        env.storage()
+            .instance()
+            .get(&DataKey::TotalPending)
+            .unwrap_or(0)
+    }
+
+    fn add_total_pending(env: &Env, amount: i128) {
+        env.storage()
+            .instance()
+            .set(&DataKey::TotalPending, &(Self::total_pending(env) + amount));
+    }
+
+    fn sub_total_pending(env: &Env, amount: i128) {
+        env.storage()
+            .instance()
+            .set(&DataKey::TotalPending, &(Self::total_pending(env) - amount));
+    }
+
+    /// Pro-rata payout for a claim of `requested` when the reserve must cover
+    /// every pending claim. Pays in full while the reserve covers them all;
+    /// otherwise pays `requested * reserve / total_pending`, rounded down.
+    /// Each payout keeps the reserve-to-pending ratio, so claims decided later
+    /// receive the same fraction as earlier ones and the reserve never goes
+    /// negative. Rounding dust stays in the reserve.
+    fn payout_share(env: &Env, requested: i128) -> Result<i128, InsuranceError> {
+        let reserve = Self::reserve(env);
+        let total = Self::total_pending(env);
+        if reserve >= total {
+            return Ok(requested);
+        }
+        requested
+            .checked_mul(reserve)
+            .map(|scaled| scaled / total)
+            .ok_or(InsuranceError::InvalidAmount)
     }
 
     fn sub_reserve(env: &Env, amount: i128) {

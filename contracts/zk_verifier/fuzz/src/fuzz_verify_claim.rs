@@ -33,12 +33,11 @@ fuzz_target!(|data: &[u8]| {
     let env = Env::default();
     env.budget().reset_unlimited();
 
-    let contract_id = env.register_contract(None, ZkVerifierContract);
+    let admin = soroban_sdk::Address::generate(&env);
+    let contract_id = env.register(ZkVerifierContract, (&admin,));
     let client = zk_verifier::ZkVerifierContractClient::new(&env, &contract_id);
 
-    let admin = soroban_sdk::Address::generate(&env);
     env.mock_all_auths();
-    client.initialize(&admin);
 
     let proof = Bytes::from_slice(&env, proof_bytes);
     let claim = Bytes::from_slice(&env, claim_bytes);

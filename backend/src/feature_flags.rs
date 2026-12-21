@@ -213,6 +213,20 @@ pub fn evaluate_flag(flag: &FeatureFlag, subject_id: &str) -> FlagEvaluation {
 
 // ── HTTP handlers ─────────────────────────────────────────────────────────────
 
+/// Generic client-facing error body for internal failures.
+///
+/// Never includes database error text (SQL fragments, table names, file
+/// paths); the detail is logged server-side keyed by `request_id`.
+fn internal_error_response(request_id: &str) -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({
+            "error": "Internal server error",
+            "request_id": request_id,
+        })),
+    )
+}
+
 /// `POST /admin/flags` — create or update a feature flag.
 pub async fn upsert_flag(
     State(state): State<Arc<FlagState>>,
@@ -236,10 +250,14 @@ pub async fn upsert_flag(
         .upsert_feature_flag(&body)
         .map(|flag| (StatusCode::OK, Json(flag)))
         .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
+            let request_id = uuid::Uuid::new_v4().to_string();
+            tracing::error!(
+                request_id = %request_id,
+                flag = %body.key,
+                error = %e,
+                "failed to upsert feature flag"
+            );
+            internal_error_response(&request_id)
         })
 }
 
@@ -248,10 +266,13 @@ pub async fn list_flags(
     State(state): State<Arc<FlagState>>,
 ) -> Result<Json<Vec<FeatureFlag>>, (StatusCode, Json<serde_json::Value>)> {
     state.db.list_feature_flags().map(Json).map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        let request_id = uuid::Uuid::new_v4().to_string();
+        tracing::error!(
+            request_id = %request_id,
+            error = %e,
+            "failed to list feature flags"
+        );
+        internal_error_response(&request_id)
     })
 }
 
@@ -263,7 +284,16 @@ pub async fn get_flag(
     match state.db.get_feature_flag(&key) {
         Ok(Some(flag)) => Ok(Json(flag)),
         Ok(None) => Err(StatusCode::NOT_FOUND),
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+        Err(err) => {
+            let request_id = uuid::Uuid::new_v4().to_string();
+            tracing::error!(
+                request_id = %request_id,
+                flag = %key,
+                error = %err,
+                "failed to fetch feature flag"
+            );
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
     }
 }
 
@@ -280,7 +310,13 @@ pub async fn evaluate_flag_handler(
         Ok(Some(flag)) => Ok(Json(evaluate_flag(&flag, &body.subject_id))),
         Ok(None) => Err(StatusCode::NOT_FOUND),
         Err(err) => {
-            tracing::warn!(flag = %key, error = %err, "feature flag lookup failed; using fallback");
+            let request_id = uuid::Uuid::new_v4().to_string();
+            tracing::warn!(
+                request_id = %request_id,
+                flag = %key,
+                error = %err,
+                "feature flag lookup failed; using fallback"
+            );
             Ok(Json(fallback_evaluation(&key, &body.subject_id)))
         }
     }
@@ -504,6 +540,61 @@ mod tests {
         assert_eq!(evaluate_flag(&flag, "user-1").flag_version, 3);
 
         let _ = std::fs::remove_file(&path);
+        Ok(())
+    }
+
+    // ── Error redaction (#1127) ────────────────────────────────────────────────
+
+    /// A database failure must not leak SQL text, table names or file paths
+    /// to the client; the body is generic and carries a request id.
+    #[tokio::test]
+    async fn db_errors_do_not_leak_sql_in_response_body() -> TestResult {
+        // Point the store at an unusable path so every query fails.
+        let bad_path = std::env::temp_dir()
+            .join(format!(
+                "ethos_flags_missing_dir_{}/nested/flags.sqlite3",
+                uuid::Uuid::new_v4()
+            ))
+            .to_string_lossy()
+            .into_owned();
+        let state = TestArc::new(FlagState::new(TestArc::new(TestDb::open(&bad_path)?)));
+
+        let (status, Json(body)) = upsert_flag(
+            State(state.clone()),
+            Json(upsert_req("leaky-flag", true, 50)),
+        )
+        .await
+        .expect_err("upsert should fail against an unusable database");
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body["error"], "Internal server error");
+        assert!(body["request_id"].as_str().is_some_and(|id| !id.is_empty()));
+
+        let (status, Json(body)) = list_flags(State(state))
+            .await
+            .expect_err("list should fail against an unusable database");
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body["error"], "Internal server error");
+        assert!(body["request_id"].as_str().is_some_and(|id| !id.is_empty()));
+
+        let serialized = body.to_string().to_lowercase();
+        for forbidden in [
+            "select",
+            "insert",
+            "update",
+            "delete",
+            "feature_flag",
+            "feature_flag_history",
+            "sqlite",
+            "no such table",
+            ".sqlite3",
+            &bad_path.to_lowercase(),
+        ] {
+            assert!(
+                !serialized.contains(forbidden),
+                "response body leaked `{forbidden}`: {serialized}"
+            );
+        }
+
         Ok(())
     }
 }

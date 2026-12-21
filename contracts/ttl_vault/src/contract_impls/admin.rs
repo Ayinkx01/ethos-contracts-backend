@@ -41,6 +41,7 @@ impl TtlVaultContract {
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        crate::state_events::emit_state_changed(&env, None, Some(admin.clone()), "initialize");
     }
 
     /// Pauses the contract, blocking all state-changing operations (Issue #814).
@@ -300,6 +301,7 @@ impl TtlVaultContract {
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        crate::state_events::emit_state_changed(&env, None, crate::state_events::admin_actor(&env), "token_whitelist");
     }
 
     /// Gets the canonical token address for a registered wrapped token.
@@ -405,15 +407,48 @@ impl TtlVaultContract {
     ///
     /// # Panics
     /// * Panics if the caller is not the admin
-    pub fn register_bridge(env: Env, chain_id: u32, bridge_address: Address) {
+    /// Proposes registering a bridge for a supported chain (issue #1073).
+    ///
+    /// The bridge does not become active immediately. It is staged as a
+    /// pending proposal and only takes effect when `apply_bridge` is called
+    /// after `BRIDGE_REGISTRATION_TIMELOCK` has elapsed, the same delay used
+    /// for protocol configuration changes. Admin-only.
+    ///
+    /// # Arguments
+    /// * `env` - The Soroban environment
+    /// * `chain_id` - A chain ID from `SUPPORTED_BRIDGE_CHAIN_IDS`
+    /// * `bridge_address` - The bridge contract on that chain
+    ///
+    /// # Panics
+    /// * Panics if the caller is not the admin
+    /// * Panics if `chain_id` is not in the supported allowlist
+    /// * Panics if an active bridge already exists for `chain_id`; it must be
+    ///   deactivated with `deactivate_bridge` before it can be replaced
+    pub fn propose_bridge(env: Env, chain_id: u32, bridge_address: Address) {
         Self::require_admin(&env);
-        let config = BridgeConfig {
-            chain_id,
-            bridge_address: bridge_address.clone(),
-            is_active: true,
+        if !SUPPORTED_BRIDGE_CHAIN_IDS.contains(&chain_id) {
+            panic_with_error!(&env, ContractError::BridgeChainNotSupported);
+        }
+        if let Some(existing) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, BridgeConfig>(&DataKey::BridgeConfig(chain_id))
+        {
+            if existing.is_active {
+                panic_with_error!(&env, ContractError::BridgeAlreadyActive);
+            }
+        }
+        let now = env.ledger().timestamp();
+        let pending = PendingBridge {
+            config: BridgeConfig {
+                chain_id,
+                bridge_address: bridge_address.clone(),
+                is_active: true,
+            },
+            proposed_at: now,
         };
-        let key = DataKey::BridgeConfig(chain_id);
-        env.storage().persistent().set(&key, &config);
+        let key = DataKey::PendingBridge(chain_id);
+        env.storage().persistent().set(&key, &pending);
         env.storage()
             .persistent()
             .extend_ttl(&key, VAULT_TTL_THRESHOLD, VAULT_TTL_LEDGERS);
@@ -421,7 +456,68 @@ impl TtlVaultContract {
             .instance()
             .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
         env.events()
-            .publish((symbol_short!("br_reg"),), (chain_id, bridge_address));
+            .publish((BRIDGE_PROPOSED_TOPIC,), (chain_id, bridge_address, now));
+    }
+
+    /// Applies a bridge registration proposed with `propose_bridge` once the
+    /// timelock has elapsed (issue #1073). Admin-only.
+    ///
+    /// # Panics
+    /// * Panics if the caller is not the admin
+    /// * Panics if no proposal exists for `chain_id`
+    /// * Panics if the timelock has not yet elapsed
+    /// * Panics if an active bridge was registered for `chain_id` in the meantime
+    pub fn apply_bridge(env: Env, chain_id: u32) {
+        Self::require_admin(&env);
+        let key = DataKey::PendingBridge(chain_id);
+        let pending: PendingBridge = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| panic_with_error!(&env, ContractError::BridgeNotProposed));
+        if env.ledger().timestamp() < pending.proposed_at + BRIDGE_REGISTRATION_TIMELOCK {
+            panic_with_error!(&env, ContractError::BridgeTimeLocked);
+        }
+        if let Some(existing) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, BridgeConfig>(&DataKey::BridgeConfig(chain_id))
+        {
+            if existing.is_active {
+                panic_with_error!(&env, ContractError::BridgeAlreadyActive);
+            }
+        }
+        let config_key = DataKey::BridgeConfig(chain_id);
+        let bridge_address = pending.config.bridge_address.clone();
+        env.storage().persistent().set(&config_key, &pending.config);
+        env.storage()
+            .persistent()
+            .extend_ttl(&config_key, VAULT_TTL_THRESHOLD, VAULT_TTL_LEDGERS);
+        env.storage().persistent().remove(&key);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        env.events()
+            .publish((BRIDGE_APPLIED_TOPIC,), (chain_id, bridge_address));
+    }
+
+    /// Cancels a pending bridge registration proposal (issue #1073). Admin-only.
+    ///
+    /// # Panics
+    /// * Panics if the caller is not the admin
+    /// * Panics if no proposal exists for `chain_id`
+    pub fn cancel_bridge_proposal(env: Env, chain_id: u32) {
+        Self::require_admin(&env);
+        let key = DataKey::PendingBridge(chain_id);
+        if !env.storage().persistent().has(&key) {
+            panic_with_error!(&env, ContractError::BridgeNotProposed);
+        }
+        env.storage().persistent().remove(&key);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        env.events()
+            .publish((BRIDGE_PROPOSAL_CANCELLED_TOPIC,), chain_id);
     }
 
     /// Deactivates a bridge.
@@ -527,6 +623,7 @@ impl TtlVaultContract {
         env.storage()
             .instance()
             .set(&DataKey::UpgradeManifest, &manifest);
+        crate::state_events::emit_state_changed(&env, None, crate::state_events::admin_actor(&env), "upgrade_manifest");
     }
 
 
@@ -600,6 +697,7 @@ impl TtlVaultContract {
             new_storage_schema_hash,
             None,
         );
+        crate::state_events::emit_state_changed(&env, None, crate::state_events::admin_actor(&env), "upgrade_manifest");
     }
 
 
@@ -790,112 +888,57 @@ impl TtlVaultContract {
     /// * Panics if vault has no staking or yield distribution configured
     /// * Panics if the vault owner has not authorized distribution
     pub fn distribute_yield(env: Env, vault_id: u64) {
+        Self::assert_not_paused(&env);
         let mut vault = Self::load_vault(&env, vault_id);
         vault.owner.require_auth();
 
-        let staking_key = DataKey::TokenStaking(vault_id);
-        let staking = env
-            .storage()
-            .persistent()
-            .get::<DataKey, TokenStaking>(&staking_key)
-            .unwrap_or_else(|| panic_with_error!(&env, ContractError::InvalidAmount));
+        let (staking, mut yield_config) = Self::load_yield_inputs(&env, vault_id);
 
-        let yield_key = DataKey::YieldDistributionConfig(vault_id);
-        let mut yield_config = env
-            .storage()
-            .persistent()
-            .get::<DataKey, YieldDistributionConfig>(&yield_key)
-            .unwrap_or_else(|| panic_with_error!(&env, ContractError::InvalidAmount));
-
-        if !staking.is_active {
-            panic_with_error!(&env, ContractError::InvalidAmount);
-        }
-
-        // Calculate only yield accrued since the last distribution, or staking
-        // activation if that happened more recently.
         let now = env.ledger().timestamp();
-        let accrual_start = yield_config.last_distribution.max(staking.staking_start);
-        let time_elapsed = now.saturating_sub(accrual_start);
-        let yield_amount = (staking.staked_amount as i128)
-            .checked_mul(staking.annual_yield_bps as i128)
-            .and_then(|v| v.checked_mul(time_elapsed as i128))
-            .and_then(|v| v.checked_div(10000 * 365 * 86400))
-            .unwrap_or(0);
-
+        let yield_amount = Self::accrued_yield(&staking, &yield_config, now);
         if yield_amount <= 0 {
             return;
         }
 
-        match &yield_config.mode {
+        match yield_config.mode.clone() {
             YieldDistributionMode::DistributeToBeneficiary => {
-                // Transfer yield to beneficiary
-                let token_client = token::Client::new(&env, &vault.token_address);
-                crate::aml::require_compliant(&env, &vault.beneficiary);
-                token_client.transfer(
-                    &env.current_contract_address(),
-                    &vault.beneficiary,
-                    &yield_amount,
+                Self::pay_yield_to_beneficiary(
+                    &env,
+                    vault_id,
+                    &vault,
+                    &mut yield_config,
+                    yield_amount,
                 );
-                yield_config.total_distributed = yield_config
-                    .total_distributed
-                    .checked_add(yield_amount)
-                    .unwrap_or(yield_config.total_distributed);
-                env.events()
-                    .publish((YIELD_DISTRIBUTED_TOPIC, vault_id), yield_amount);
             }
             YieldDistributionMode::Reinvest => {
-                // Reinvest yield back into vault
-                vault.balance = vault
-                    .balance
-                    .checked_add(yield_amount)
-                    .unwrap_or(vault.balance);
-                yield_config.total_reinvested = yield_config
-                    .total_reinvested
-                    .checked_add(yield_amount)
-                    .unwrap_or(yield_config.total_reinvested);
-                env.events()
-                    .publish((YIELD_REINVESTED_TOPIC, vault_id), yield_amount);
+                Self::reinvest_yield(&env, vault_id, &mut vault, &mut yield_config, yield_amount);
             }
             YieldDistributionMode::Split(beneficiary_bps) => {
-                // Split yield between beneficiary and reinvestment
-                let beneficiary_amount = (yield_amount as i128)
-                    .checked_mul(*beneficiary_bps as i128)
-                    .and_then(|v| v.checked_div(10000))
-                    .unwrap_or(0);
-                let reinvest_amount = yield_amount.saturating_sub(beneficiary_amount);
-
+                let (beneficiary_amount, reinvest_amount) =
+                    Self::split_yield(yield_amount, beneficiary_bps);
                 if beneficiary_amount > 0 {
-                    let token_client = token::Client::new(&env, &vault.token_address);
-                    crate::aml::require_compliant(&env, &vault.beneficiary);
-                    token_client.transfer(
-                        &env.current_contract_address(),
-                        &vault.beneficiary,
-                        &beneficiary_amount,
+                    Self::pay_yield_to_beneficiary(
+                        &env,
+                        vault_id,
+                        &vault,
+                        &mut yield_config,
+                        beneficiary_amount,
                     );
-                    yield_config.total_distributed = yield_config
-                        .total_distributed
-                        .checked_add(beneficiary_amount)
-                        .unwrap_or(yield_config.total_distributed);
-                    env.events()
-                        .publish((YIELD_DISTRIBUTED_TOPIC, vault_id), beneficiary_amount);
                 }
-
                 if reinvest_amount > 0 {
-                    vault.balance = vault
-                        .balance
-                        .checked_add(reinvest_amount)
-                        .unwrap_or(vault.balance);
-                    yield_config.total_reinvested = yield_config
-                        .total_reinvested
-                        .checked_add(reinvest_amount)
-                        .unwrap_or(yield_config.total_reinvested);
-                    env.events()
-                        .publish((YIELD_REINVESTED_TOPIC, vault_id), reinvest_amount);
+                    Self::reinvest_yield(
+                        &env,
+                        vault_id,
+                        &mut vault,
+                        &mut yield_config,
+                        reinvest_amount,
+                    );
                 }
             }
         }
 
         yield_config.last_distribution = now;
+        let yield_key = DataKey::YieldDistributionConfig(vault_id);
         env.storage().persistent().set(&yield_key, &yield_config);
         env.storage()
             .persistent()
@@ -904,6 +947,95 @@ impl TtlVaultContract {
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+    }
+
+    /// Loads the staking and yield configuration used by `distribute_yield`.
+    /// Panics with `InvalidAmount` if either is missing or staking is inactive.
+    fn load_yield_inputs(env: &Env, vault_id: u64) -> (TokenStaking, YieldDistributionConfig) {
+        let staking = env
+            .storage()
+            .persistent()
+            .get::<DataKey, TokenStaking>(&DataKey::TokenStaking(vault_id))
+            .unwrap_or_else(|| panic_with_error!(env, ContractError::InvalidAmount));
+
+        let yield_config = env
+            .storage()
+            .persistent()
+            .get::<DataKey, YieldDistributionConfig>(&DataKey::YieldDistributionConfig(vault_id))
+            .unwrap_or_else(|| panic_with_error!(env, ContractError::InvalidAmount));
+
+        if !staking.is_active {
+            panic_with_error!(env, ContractError::InvalidAmount);
+        }
+
+        (staking, yield_config)
+    }
+
+    /// Yield accrued since the last distribution, or since staking started if
+    /// that happened more recently. Returns 0 when nothing has accrued.
+    fn accrued_yield(
+        staking: &TokenStaking,
+        yield_config: &YieldDistributionConfig,
+        now: u64,
+    ) -> i128 {
+        let accrual_start = yield_config.last_distribution.max(staking.staking_start);
+        let time_elapsed = now.saturating_sub(accrual_start);
+        (staking.staked_amount as i128)
+            .checked_mul(staking.annual_yield_bps as i128)
+            .and_then(|v| v.checked_mul(time_elapsed as i128))
+            .and_then(|v| v.checked_div(10000 * 365 * 86400))
+            .unwrap_or(0)
+    }
+
+    /// Splits `yield_amount` into `(beneficiary_share, reinvest_share)`.
+    /// The beneficiary share is rounded down and the remainder is reinvested.
+    fn split_yield(yield_amount: i128, beneficiary_bps: u32) -> (i128, i128) {
+        let beneficiary_amount = yield_amount
+            .checked_mul(beneficiary_bps as i128)
+            .and_then(|v| v.checked_div(10000))
+            .unwrap_or(0);
+        (
+            beneficiary_amount,
+            yield_amount.saturating_sub(beneficiary_amount),
+        )
+    }
+
+    /// Transfers `amount` of yield to the vault beneficiary and records it in
+    /// `total_distributed`. The caller must ensure `amount > 0`.
+    fn pay_yield_to_beneficiary(
+        env: &Env,
+        vault_id: u64,
+        vault: &Vault,
+        yield_config: &mut YieldDistributionConfig,
+        amount: i128,
+    ) {
+        let token_client = token::Client::new(env, &vault.token_address);
+        crate::aml::require_compliant(env, &vault.beneficiary);
+        token_client.transfer(&env.current_contract_address(), &vault.beneficiary, &amount);
+        yield_config.total_distributed = yield_config
+            .total_distributed
+            .checked_add(amount)
+            .unwrap_or(yield_config.total_distributed);
+        env.events()
+            .publish((YIELD_DISTRIBUTED_TOPIC, vault_id), amount);
+    }
+
+    /// Credits `amount` of yield back to the vault balance and records it in
+    /// `total_reinvested`. The caller must ensure `amount > 0`.
+    fn reinvest_yield(
+        env: &Env,
+        vault_id: u64,
+        vault: &mut Vault,
+        yield_config: &mut YieldDistributionConfig,
+        amount: i128,
+    ) {
+        vault.balance = vault.balance.checked_add(amount).unwrap_or(vault.balance);
+        yield_config.total_reinvested = yield_config
+            .total_reinvested
+            .checked_add(amount)
+            .unwrap_or(yield_config.total_reinvested);
+        env.events()
+            .publish((YIELD_REINVESTED_TOPIC, vault_id), amount);
     }
 
     /// Returns whether the contract is currently paused.
@@ -1115,15 +1247,22 @@ impl TtlVaultContract {
     /// Proposes a new admin with a 24-hour timelock (Issue #813).
     /// Only the current admin can call this. The proposed admin must call
     /// `accept_admin` after the timelock has elapsed.
+    ///
+    /// The proposal expires `ADMIN_TRANSFER_EXPIRY` seconds after it is made
+    /// (issue #1072). Proposing again replaces any earlier pending nominee.
     pub fn propose_new_admin(env: Env, new_admin: Address) {
         Self::require_admin(&env);
         let proposed_at = env.ledger().timestamp();
+        let expires_at = proposed_at + ADMIN_TRANSFER_EXPIRY;
         env.storage()
             .instance()
             .set(&DataKey::PendingAdmin, &new_admin);
         env.storage()
             .instance()
             .set(&DataKey::AdminTransferProposedAt, &proposed_at);
+        env.storage()
+            .instance()
+            .set(&DataKey::AdminTransferExpiresAt, &expires_at);
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
@@ -1150,13 +1289,27 @@ impl TtlVaultContract {
             .get(&DataKey::PendingAdmin)
             .unwrap_or_else(|| panic_with_error!(&env, ContractError::NoPendingAdmin));
         pending.require_auth();
+        // A pending admin without a proposal timestamp cannot have been proposed
+        // through `propose_new_admin`. Treating the missing timestamp as 0 would
+        // make the timelock already elapsed, so reject the transfer instead (#1077).
         let proposed_at: u64 = env
             .storage()
             .instance()
             .get(&DataKey::AdminTransferProposedAt)
-            .unwrap_or(0);
-        if env.ledger().timestamp() < proposed_at + ADMIN_TRANSFER_TIMELOCK {
+            .unwrap_or_else(|| panic_with_error!(&env, ContractError::NoPendingAdmin));
+        // A missing expiry is an error, never a zero that would expire the proposal
+        // trivially (issue #1072).
+        let expires_at: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::AdminTransferExpiresAt)
+            .unwrap_or_else(|| panic_with_error!(&env, ContractError::AdminTransferProposalMissing));
+        let now = env.ledger().timestamp();
+        if now < proposed_at + ADMIN_TRANSFER_TIMELOCK {
             panic_with_error!(&env, ContractError::AdminTransferTimeLocked);
+        }
+        if now >= expires_at {
+            panic_with_error!(&env, ContractError::AdminTransferExpired);
         }
         env.storage().instance().set(&DataKey::Admin, &pending);
         env.storage().instance().remove(&DataKey::PendingAdmin);
@@ -1165,8 +1318,53 @@ impl TtlVaultContract {
             .remove(&DataKey::AdminTransferProposedAt);
         env.storage()
             .instance()
+            .remove(&DataKey::AdminTransferExpiresAt);
+        env.storage()
+            .instance()
             .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
         env.events()
             .publish((ADMIN_TRANSFER_COMPLETED_TOPIC,), pending);
+    }
+
+    /// Cancels the pending admin transfer, if any (issue #1072). Admin-only.
+    ///
+    /// # Panics
+    /// * Panics if the caller is not the admin
+    /// * Panics if there is no pending admin transfer
+    pub fn cancel_admin_transfer(env: Env) {
+        Self::require_admin(&env);
+        let pending: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingAdmin)
+            .unwrap_or_else(|| panic_with_error!(&env, ContractError::NoPendingAdmin));
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        env.storage()
+            .instance()
+            .remove(&DataKey::AdminTransferProposedAt);
+        env.storage()
+            .instance()
+            .remove(&DataKey::AdminTransferExpiresAt);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        env.events()
+            .publish((ADMIN_TRANSFER_CANCELLED_TOPIC,), pending);
+    }
+
+    /// Sets the minimum cooldown (seconds) between consecutive check-ins.
+    ///
+    /// Admin-only. Prevents owners from spamming check-ins to waste storage.
+    /// Set to 0 to disable rate limiting entirely.
+    pub fn set_min_checkin_cooldown(env: Env, cooldown_seconds: u64) {
+        Self::require_admin(&env);
+        env.storage()
+            .instance()
+            .set(&DataKey::MinCheckInCooldown, &cooldown_seconds);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        env.events()
+            .publish((CHECKIN_RATE_LIMITED_TOPIC,), cooldown_seconds);
     }
 }
