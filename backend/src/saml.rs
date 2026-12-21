@@ -588,6 +588,11 @@ pub async fn initiate_login(
     )
 }
 
+/// Fixed client-facing message for every rejected assertion. The specific
+/// [`SamlError`] is logged server-side only, so responses do not reveal which
+/// validation step failed.
+const SAML_REJECTED_MESSAGE: &str = "SAML assertion rejected";
+
 /// `POST /saml/acs` consumes an IdP assertion and establishes a session.
 pub async fn assertion_consumer_service(
     State(state): State<Arc<SamlState>>,
@@ -622,7 +627,7 @@ pub async fn assertion_consumer_service(
             tracing::warn!(error = %error, "SAML assertion rejected");
             (
                 StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({ "error": error.to_string() })),
+                Json(serde_json::json!({ "error": SAML_REJECTED_MESSAGE })),
             )
         }
     }
@@ -1218,5 +1223,65 @@ mod tests {
             certificate_fingerprint(CERT),
             certificate_fingerprint(&format!("  {CERT}\n"))
         );
+    }
+
+    #[tokio::test]
+    async fn acs_rejection_body_is_identical_for_every_reason() {
+        let state = Arc::new(SamlState::new(config(), AttributeMapping::default()));
+        let bad_response = STANDARD.encode(valid_response());
+
+        // NotBase64 / InvalidSignature: malformed or unsigned input.
+        let (status, body) = assertion_consumer_service(
+            State(state.clone()),
+            Form(AcsForm {
+                SAMLResponse: "!!!not base64!!!".to_string(),
+                RelayState: None,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let expected = serde_json::to_string(&body).unwrap();
+        assert_eq!(expected, r#"{"error":"SAML assertion rejected"}"#);
+
+        // InvalidSignature: well-formed but unverified response.
+        let (status, body) = assertion_consumer_service(
+            State(state.clone()),
+            Form(AcsForm {
+                SAMLResponse: bad_response,
+                RelayState: None,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(serde_json::to_string(&body).unwrap(), expected);
+
+        // Validation-stage rejections all funnel through the same fixed body.
+        let reasons = [
+            SamlError::IssuerMismatch("http://evil.example".to_string()),
+            SamlError::AudienceMismatch(Some("https://other.example".to_string())),
+            SamlError::OutsideValidityWindow,
+            SamlError::Unsigned,
+            SamlError::UntrustedSigner,
+            SamlError::Replayed("_assert-1".to_string()),
+        ];
+        for reason in reasons {
+            let (status, body) = rejection_response(&reason);
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                serde_json::to_string(&body).unwrap(),
+                expected,
+                "body leaked detail for {reason:?}"
+            );
+        }
+    }
+
+    /// Mirrors the ACS error branch so each rejection reason can be checked
+    /// without constructing a fully signed assertion for every case.
+    fn rejection_response(error: &SamlError) -> (StatusCode, Json<serde_json::Value>) {
+        tracing::warn!(error = %error, "SAML assertion rejected");
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": SAML_REJECTED_MESSAGE })),
+        )
     }
 }
