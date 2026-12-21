@@ -105,11 +105,21 @@ impl TtlVaultContract {
     pub fn initiate_passkey_recovery(
         env: Env,
         vault_id: u64,
+        caller: Address,
         new_passkey_hash: BytesN<32>,
         recovery_code: String,
-        contacts: Vec<Address>,
         required: u32,
     ) -> Result<(), ContractError> {
+        let vault = Self::load_vault(&env, vault_id);
+        if caller != vault.owner {
+            return Err(ContractError::NotOwner);
+        }
+        vault.owner.require_auth();
+        let contacts: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::RecoveryContacts(vault_id))
+            .unwrap_or_else(|| Vec::new(&env));
         if required == 0 || required > contacts.len() {
             return Err(ContractError::InvalidThreshold);
         }
@@ -123,9 +133,6 @@ impl TtlVaultContract {
         env.storage()
             .persistent()
             .set(&DataKey::PasskeyRecoveryRequest(vault_id), &req);
-        env.storage()
-            .persistent()
-            .set(&DataKey::RecoveryContacts(vault_id), &contacts);
         env.events().publish(
             (PASSKEY_RECOVERY_INITIATED_TOPIC, vault_id),
             new_passkey_hash,
@@ -984,6 +991,21 @@ impl TtlVaultContract {
         if vault.status != ReleaseStatus::Locked {
             return Err(ContractError::AlreadyReleased);
         }
+        const MAX_RECOVERY_CONTACTS: u32 = 10;
+        let key = DataKey::RecoveryContacts(vault_id);
+        let mut contacts: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(&env));
+        if contacts.iter().any(|existing| existing == contact) {
+            return Err(ContractError::DuplicateRecoveryContact);
+        }
+        if contacts.len() >= MAX_RECOVERY_CONTACTS {
+            return Err(ContractError::TooManyRecoveryContacts);
+        }
+        contacts.push_back(contact.clone());
+        env.storage().persistent().set(&key, &contacts);
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
@@ -1609,9 +1631,7 @@ impl TtlVaultContract {
         for i in 0..code_hashes.len() {
             // Index is bounded by `code_hashes.len()`; surface a typed error
             // rather than panicking if the invariant is ever violated.
-            let code_hash = code_hashes
-                .get(i)
-                .ok_or(ContractError::InvalidBackupCode)?;
+            let code_hash = code_hashes.get(i).ok_or(ContractError::InvalidBackupCode)?;
             codes.push_back(HashedBackupCode {
                 code_hash,
                 used: false,
@@ -1710,9 +1730,7 @@ impl TtlVaultContract {
         // Extend TTL by 30 days
         vault.last_check_in = env.ledger().timestamp();
         Self::save_vault(&env, vault_id, &vault);
-        env.storage()
-            .persistent()
-            .set(&encrypted_key, &codes);
+        env.storage().persistent().set(&encrypted_key, &codes);
         if migrate_legacy {
             env.storage().persistent().remove(&legacy_key);
         }

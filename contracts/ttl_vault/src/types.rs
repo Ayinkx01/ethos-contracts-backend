@@ -349,7 +349,7 @@ pub const MAX_NOTES_LEN: u32 = 1024;
 /// Maximum length for custom metadata bytes (2KB) - Issue #378
 pub const MAX_CUSTOM_METADATA_LEN: u32 = 2048;
 
-#[contracttype(export = false)]
+#[contracttype]
 #[derive(Clone)]
 pub enum DataKey {
     Vault(u64),

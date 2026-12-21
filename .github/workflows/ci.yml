@@ -44,7 +44,7 @@ jobs:
       # broke every CI run once rustc moved past 1.96.x. Bump deliberately.
       - uses: dtolnay/rust-toolchain@3f2778ee6a28c53e512b95bbcf7b2120993da70d # 1.96.1
         with:
-          targets: wasm32-unknown-unknown
+          targets: wasm32v1-none
           components: clippy, rustfmt
 
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -77,11 +77,16 @@ jobs:
           cargo run --package ethos-protocol-backend --bin doc_generator -- \
             --module feature_flags --output docs/generated/feature_flags.md
 
+      - name: Install Stellar CLI
+        run: |
+          curl -sSfL "https://github.com/stellar/stellar-cli/releases/download/v25.2.0/stellar-cli-25.2.0-x86_64-unknown-linux-gnu.tar.gz" | tar xz -C /tmp
+          sudo mv /tmp/stellar /usr/local/bin/stellar
+
       # Build the deployable artifact before tests so the upgrade simulation
       # can install and replace a real Soroban WASM contract.
       - name: Build WASM artifact
         id: wasm-build
-        run: cargo build --package ttl-vault --target wasm32-unknown-unknown --release
+        run: stellar contract build --package ttl-vault
 
       # ── Required check (Issue #424) ─────────────────────────────────────────
       # Runs ALL #[cfg(test)] modules, which includes:
@@ -95,7 +100,7 @@ jobs:
 
       - name: Simulate contract upgrade
         env:
-          TTL_VAULT_WASM_PATH: target/wasm32-unknown-unknown/release/ttl_vault.wasm
+          TTL_VAULT_WASM_PATH: target/wasm32v1-none/release/ttl_vault.wasm
         run: cargo test --package ttl-vault upgrade_simulation_tests::successful_wasm_upgrade_preserves_initialized_state -- --ignored
 
       - name: Check formatting
@@ -217,7 +222,7 @@ jobs:
           TTL_VAULT_WARN_BYTES=$((460 * 1024))   # 460 KB warning threshold
           TTL_VAULT_HARD_BYTES=$((512 * 1024))   # 512 KB hard limit
 
-          WASM_PATH="target/wasm32-unknown-unknown/release/ttl_vault.wasm"
+          WASM_PATH="target/wasm32v1-none/release/ttl_vault.wasm"
 
           if [ ! -f "$WASM_PATH" ]; then
             echo "❌ WASM artifact not found at $WASM_PATH"

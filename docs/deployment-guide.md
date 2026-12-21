@@ -64,7 +64,7 @@ SENTRY_DSN=<optional-error-tracking>
 ./scripts/build.sh
 ```
 
-This produces optimized WASM binaries in `target/wasm32-unknown-unknown/release/`.
+This produces optimized WASM binaries in `target/wasm32v1-none/release/`.
 
 ### 2. Deploy to Mainnet
 
