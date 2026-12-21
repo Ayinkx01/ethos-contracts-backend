@@ -448,6 +448,7 @@ impl TtlVaultContract {
         vault_id: u64,
         caller: Address,
     ) -> Result<(), ContractError> {
+        Self::assert_not_paused(&env);
         caller.require_auth();
         let vault = Self::load_vault(&env, vault_id);
         // Only primary beneficiary (vault.beneficiary)
@@ -531,6 +532,7 @@ impl TtlVaultContract {
         vault_id: u64,
         caller: Address,
     ) -> Result<(), ContractError> {
+        Self::assert_not_paused(&env);
         caller.require_auth();
         let vault = Self::load_vault(&env, vault_id);
         let is_primary = caller == vault.beneficiary;
@@ -764,6 +766,7 @@ impl TtlVaultContract {
         if interval == 0 || num_installments == 0 {
             return Err(ContractError::InvalidAmount);
         }
+        let total_amount = beneficiary_allocation(&vault, &beneficiary)?;
         let schedule = BeneficiaryVestingSchedule {
             beneficiary: beneficiary.clone(),
             vault_id,
@@ -771,7 +774,7 @@ impl TtlVaultContract {
             interval,
             num_installments,
             claimed_installments: 0,
-            total_amount: vault.balance,
+            total_amount,
             cliff_period,
         };
         env.storage().persistent().set(
@@ -802,11 +805,15 @@ impl TtlVaultContract {
     }
 
     /// Claim available vesting installments for a specific beneficiary - Issue #525
+    ///
+    /// Only the beneficiary may claim their own schedule (Issue #1059).
     pub fn claim_beneficiary_vesting(
         env: Env,
         vault_id: u64,
         beneficiary: Address,
     ) -> Result<i128, ContractError> {
+        Self::assert_not_paused(&env);
+        beneficiary.require_auth();
         let mut vault = Self::load_vault(&env, vault_id);
         if vault.status != ReleaseStatus::Released {
             return Err(ContractError::AlreadyReleased);
@@ -833,13 +840,12 @@ impl TtlVaultContract {
             return Err(ContractError::NothingToClaimYet);
         }
 
-        let per_installment = schedule.total_amount / (schedule.num_installments as i128);
-        let new_claims = available_installments - schedule.claimed_installments;
-        let mut amount = per_installment * (new_claims as i128);
-
-        if available_installments == schedule.num_installments {
-            amount = vault.balance;
-        }
+        // Payout is the difference between the cumulative amount due after this
+        // claim and the cumulative amount already paid. The final installment
+        // pays out the remainder of the beneficiary's own allocation (never the
+        // whole vault balance) - Issue #1060.
+        let amount = vested_due(&schedule, available_installments)
+            - vested_due(&schedule, schedule.claimed_installments);
 
         if amount <= 0 || amount > vault.balance {
             return Err(ContractError::InvalidAmount);
@@ -2235,6 +2241,7 @@ impl TtlVaultContract {
         proof: Bytes,
         claim: Address,
     ) -> Result<(), ContractError> {
+        Self::assert_not_paused(&env);
         let com_key = DataKey::BeneficiaryCommitment(vault_id);
         let entry: BeneficiaryCommitment = env
             .storage()
@@ -2441,10 +2448,16 @@ impl TtlVaultContract {
 
     /// Repays a TTL borrow, restoring the lender vault's TTL.
     ///
+    /// The lender's check-in is moved forward by the borrowed amount, but never
+    /// past `now + max_ttl_seconds - check_in_interval`. That is the latest
+    /// check-in that keeps the lender's deadline within the same bound that
+    /// `check_in` enforces. The check-in is never moved backwards.
+    ///
     /// # Errors
     /// * `NotOwner`               - caller is not borrower vault owner
     /// * `TtlBorrowNotFound`      - no borrow record exists
     /// * `TtlBorrowAlreadyRepaid` - borrow was already repaid
+    /// * `InvalidStateTransition` - the lender's check-in is already in the future
     pub fn repay_ttl_borrow(
         env: Env,
         borrower_vault_id: u64,
@@ -2464,8 +2477,26 @@ impl TtlVaultContract {
         if record.repaid {
             return Err(ContractError::TtlBorrowAlreadyRepaid);
         }
+        let now = env.ledger().timestamp();
         let mut lender = Self::load_vault(&env, record.lender_vault_id);
-        lender.last_check_in = lender.last_check_in.saturating_add(record.borrowed_seconds);
+        // A check-in in the future means stored state is inconsistent. Refuse to
+        // adjust it further, before anything is written.
+        if lender.last_check_in > now {
+            return Err(ContractError::InvalidStateTransition);
+        }
+        // Restore the borrowed time, capped so the lender's deadline stays within
+        // `now + max_ttl_seconds`, the bound that check-in enforces.
+        let max_ttl = Self::get_max_ttl_seconds(env.clone());
+        let latest_check_in = now
+            .saturating_add(max_ttl)
+            .saturating_sub(lender.check_in_interval);
+        let restored = lender
+            .last_check_in
+            .saturating_add(record.borrowed_seconds)
+            .min(latest_check_in);
+        // Never move the check-in backwards, even if it is already past the cap
+        // (for example after the maximum TTL was lowered).
+        lender.last_check_in = restored.max(lender.last_check_in);
         Self::save_vault(&env, record.lender_vault_id, &lender);
         record.repaid = true;
         env.storage().persistent().set(&key, &record);
@@ -2621,4 +2652,47 @@ impl TtlVaultContract {
             .get(&DataKey::CheckInGeoLog(vault_id))
             .unwrap_or_else(|| Vec::new(&env))
     }
+}
+
+/// Cumulative amount a beneficiary schedule has vested after `installments`
+/// installments have unlocked. The final installment settles the full
+/// allocation, so per-installment integer-division dust is paid out exactly once
+/// and never exceeds `total_amount` (Issue #1060).
+fn vested_due(schedule: &BeneficiaryVestingSchedule, installments: u32) -> i128 {
+    if installments >= schedule.num_installments {
+        schedule.total_amount
+    } else {
+        let per_installment = schedule.total_amount / (schedule.num_installments as i128);
+        per_installment * (installments as i128)
+    }
+}
+
+/// Returns the share of a vault's balance allocated to `beneficiary` when a
+/// beneficiary-specific vesting schedule is created (Issue #1060).
+///
+/// - With no multi-beneficiary split, only the vault's primary beneficiary is
+///   allocated the full balance.
+/// - With a split, the beneficiary receives their basis-point share of the balance.
+/// - Addresses outside the vault's beneficiaries are allocated nothing.
+fn beneficiary_allocation(
+    vault: &types::Vault,
+    beneficiary: &Address,
+) -> Result<i128, ContractError> {
+    if vault.beneficiaries.is_empty() {
+        return Ok(if *beneficiary == vault.beneficiary {
+            vault.balance
+        } else {
+            0
+        });
+    }
+    for entry in vault.beneficiaries.iter() {
+        if entry.address == *beneficiary {
+            return vault
+                .balance
+                .checked_mul(entry.bps as i128)
+                .map(|scaled| scaled / 10_000)
+                .ok_or(ContractError::InvalidAmount);
+        }
+    }
+    Ok(0)
 }

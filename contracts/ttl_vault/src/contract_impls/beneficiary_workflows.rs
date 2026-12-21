@@ -103,10 +103,20 @@ impl TtlVaultContract {
         Ok(())
     }
 
-    /// Executes a scheduled withdrawal if conditions are met. Anyone can call.
-    pub fn execute_scheduled_withdrawal(env: Env, vault_id: u64) -> Result<(), ContractError> {
+    /// Executes a scheduled withdrawal if conditions are met.
+    ///
+    /// Only the vault owner or the payout recipient (the delegated beneficiary,
+    /// or the vault beneficiary when no delegate is set) may call this. Issue #1058.
+    pub fn execute_scheduled_withdrawal(
+        env: Env,
+        vault_id: u64,
+        caller: Address,
+    ) -> Result<(), ContractError> {
         Self::assert_not_paused(&env);
         let mut vault = Self::load_vault(&env, vault_id);
+        let payout_recipient =
+            Self::get_delegated_beneficiary(&env, vault_id).unwrap_or(vault.beneficiary.clone());
+        Self::assert_payout_caller(&vault, &caller, &payout_recipient)?;
 
         let key = DataKey::WithdrawalSchedule(vault_id);
         let mut schedule = env
@@ -953,6 +963,7 @@ impl TtlVaultContract {
         proposal_id: u64,
         caller: Address,
     ) -> Result<(), ContractError> {
+        Self::assert_not_paused(&env);
         caller.require_auth();
         let vault = Self::load_vault(&env, vault_id);
         if caller != vault.owner {

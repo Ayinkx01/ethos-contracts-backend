@@ -478,7 +478,7 @@ impl TtlVaultContract {
     /// the previous snapshot are stored (differentially compressed), with a
     /// full checkpoint every `incremental_snapshots::FULL_SNAPSHOT_INTERVAL`
     /// snapshots. Anyone may call this. Returns the snapshot sequence number.
-    pub fn create_incremental_snapshot(env: Env, vault_id: u64) -> u32 {
+    pub fn create_incremental_snapshot(env: Env, vault_id: u64) -> Result<u32, ContractError> {
         let vault = Self::load_vault(&env, vault_id);
         incremental_snapshots::create_snapshot(&env, vault_id, &vault)
     }

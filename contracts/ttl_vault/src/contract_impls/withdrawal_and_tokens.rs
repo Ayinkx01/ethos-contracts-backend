@@ -475,9 +475,14 @@ impl TtlVaultContract {
     /// * `ContractError::AlreadyReleased` - If vault is not in Released status
     /// * `ContractError::NothingToClaimYet` - If no missed installments to catch up on
     /// * `ContractError::VestingAlreadyComplete` - If all installments already claimed
-    pub fn claim_catchup_vesting(env: Env, vault_id: u64) -> Result<i128, ContractError> {
+    pub fn claim_catchup_vesting(
+        env: Env,
+        vault_id: u64,
+        caller: Address,
+    ) -> Result<i128, ContractError> {
         Self::assert_not_paused(&env);
         let mut vault = Self::load_vault(&env, vault_id);
+        Self::assert_payout_caller(&vault, &caller, &vault.beneficiary)?;
 
         if vault.status != ReleaseStatus::Released {
             return Err(ContractError::AlreadyReleased);
@@ -538,6 +543,8 @@ impl TtlVaultContract {
         if vault.balance < amount {
             return Err(ContractError::InsufficientBalance);
         }
+        // Issue #1053: the vault's spending limit caps catch-up claims too.
+        Self::ensure_within_spending_limit(&vault, amount)?;
 
         Self::pay_installment_to_beneficiaries(&env, &vault, amount, &mut |recipient, share| {
             env.events().publish(
@@ -634,9 +641,14 @@ impl TtlVaultContract {
     /// * `ContractError::NothingToClaimYet` - If no installments available
     /// * `ContractError::VestingAlreadyComplete` - If all installments already claimed
     /// * `ContractError::InsufficientBalance` - If vault balance is too low for bonus
-    pub fn claim_with_bonus(env: Env, vault_id: u64) -> Result<i128, ContractError> {
+    pub fn claim_with_bonus(
+        env: Env,
+        vault_id: u64,
+        caller: Address,
+    ) -> Result<i128, ContractError> {
         Self::assert_not_paused(&env);
         let mut vault = Self::load_vault(&env, vault_id);
+        Self::assert_payout_caller(&vault, &caller, &vault.beneficiary)?;
 
         if vault.status != ReleaseStatus::Released {
             return Err(ContractError::AlreadyReleased);
@@ -681,8 +693,19 @@ impl TtlVaultContract {
         let base_amount = if unlocked >= schedule.num_installments {
             vault.balance
         } else {
-            per_installment * claimable as i128
+            per_installment
+                .checked_mul(claimable as i128)
+                .ok_or(ContractError::InvalidAmount)?
         };
+
+        // Reject zero-value claims explicitly instead of emitting a claim event
+        // and transferring nothing (Issue #1062).
+        if vault.balance <= 0 {
+            return Err(ContractError::InsufficientBalance);
+        }
+        if base_amount <= 0 {
+            return Err(ContractError::InvalidAmount);
+        }
 
         // Determine if all claimable installments are on time.
         // An installment i (1-based from claimed+1) is on time if:
@@ -698,20 +721,31 @@ impl TtlVaultContract {
             }
         }
 
+        // Checked arithmetic so an overflow surfaces as a contract error rather
+        // than aborting the transaction (Issue #1061).
         let bonus = if all_on_time {
-            base_amount * bonus_cfg.bonus_bps as i128 / 10_000
+            base_amount
+                .checked_mul(bonus_cfg.bonus_bps as i128)
+                .map(|scaled| scaled / 10_000)
+                .ok_or(ContractError::InvalidAmount)?
         } else {
             0
         };
 
-        let total_amount = base_amount + bonus;
+        let total_amount = base_amount
+            .checked_add(bonus)
+            .ok_or(ContractError::InvalidAmount)?;
 
         if vault.balance < total_amount {
-            // If vault can't cover the bonus, pay base only
+            // If vault can't cover the bonus, pay base only. Both `base_amount`
+            // and `vault.balance` are positive (checked above), so `fallback` is
+            // always a positive payout (Issue #1062).
             let fallback = base_amount.min(vault.balance);
             if vault.balance < fallback {
                 return Err(ContractError::InsufficientBalance);
             }
+            // Issue #1053: the vault's spending limit caps bonus claims too.
+            Self::ensure_within_spending_limit(&vault, fallback)?;
             // Pay base without bonus
             Self::pay_installment_to_beneficiaries(
                 &env,
@@ -738,6 +772,9 @@ impl TtlVaultContract {
                 .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
             return Ok(fallback);
         }
+
+        // Issue #1053: the spending limit applies to the bonus-inclusive payout.
+        Self::ensure_within_spending_limit(&vault, total_amount)?;
 
         let single = vault.beneficiaries.is_empty();
         Self::pay_installment_to_beneficiaries(
@@ -1668,8 +1705,9 @@ impl TtlVaultContract {
         env: Env,
         slice_id: u64,
         slice_data: Bytes,
-    ) -> composition_rules::ValidationResult {
+    ) -> Result<composition_rules::ValidationResult, ContractError> {
         composition_rules::validate_slice_with_rules(&env, slice_id, &slice_data)
+            .map_err(|_| ContractError::CompositionRuleConflict)
     }
 
     /// Retrieve a single composition rule by ID.
@@ -2013,12 +2051,12 @@ impl TtlVaultContract {
         if caller != vault.owner {
             return Err(ContractError::NotOwner);
         }
-        Ok(slice_failover::register_backup_slice(
+        slice_failover::register_backup_slice(
             &env,
             primary_slice_id,
             backup_slice_id,
             failure_threshold,
-        ))
+        )
     }
 
     /// Get the list of backup slices registered for a primary slice.

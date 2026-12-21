@@ -287,6 +287,7 @@ impl TtlVaultContract {
         donor: Address,
         amount: i128,
     ) -> donations::DonationRecord {
+        Self::assert_not_paused(&env);
         donor.require_auth();
         Self::assert_compliant(&env, &donor);
         let vault = Self::load_vault(&env, vault_id);

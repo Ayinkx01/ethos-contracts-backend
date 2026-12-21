@@ -25,14 +25,19 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@3f2778ee6a28c53e512b95bbcf7b2120993da70d # 1.96.1
         with:
-          targets: wasm32-unknown-unknown
+          targets: wasm32v1-none
+
+      - name: Install Stellar CLI
+        run: |
+          curl -sSfL "https://github.com/stellar/stellar-cli/releases/download/v25.2.0/stellar-cli-25.2.0-x86_64-unknown-linux-gnu.tar.gz" | tar xz -C /tmp
+          sudo mv /tmp/stellar /usr/local/bin/stellar
 
       - name: First build
         run: |
           rm -rf target
           ./scripts/build.sh
           mkdir -p /tmp/build-a
-          cp target/wasm32-unknown-unknown/release/*.wasm /tmp/build-a/
+          cp target/wasm32v1-none/release/*.wasm /tmp/build-a/
           cp target/wasm-hashes.txt /tmp/build-a/
 
       - name: Second independent build (clean target dir, fresh cargo home)
@@ -44,7 +49,7 @@ jobs:
           export CARGO_HOME="$(mktemp -d)"
           ./scripts/build.sh
           mkdir -p /tmp/build-b
-          cp target/wasm32-unknown-unknown/release/*.wasm /tmp/build-b/
+          cp target/wasm32v1-none/release/*.wasm /tmp/build-b/
           cp target/wasm-hashes.txt /tmp/build-b/
 
       - name: Diff WASM hashes
