@@ -2,8 +2,8 @@
 //!
 //! # Escrow condition schema (#784)
 //!
-//! `escrow_sbt` accepts a `conditions: Bytes` blob that is now a typed,
-//! versioned encoding instead of an opaque payload. The format is:
+//! `escrow_sbt` accepts a `conditions: Bytes` blob that is a typed,
+//! versioned encoding:
 //!
 //! ```text
 //! [version: u8 = 1][count: u64 BE][condition_0][condition_1]...
@@ -46,6 +46,47 @@ pub const MAX_CONDITIONS: u64 = 32;
 const TAG_EXPIRY: u8 = 1;
 const TAG_MIN_TIME: u8 = 2;
 const TAG_REQUIRED_SIGNER: u8 = 3;
+/// Header length: version (1 byte) + condition count (4 bytes).
+const HEADER_LEN: u32 = 5;
+/// Upper bound on conditions per escrow, keeping on-chain evaluation bounded.
+pub const MAX_CONDITIONS: u32 = 16;
+
+const ESCROW_CREATED_TOPIC: Symbol = symbol_short!("esc_crt");
+const ESCROW_RELEASED_TOPIC: Symbol = symbol_short!("esc_rel");
+const ESCROW_CANCELLED_TOPIC: Symbol = symbol_short!("esc_cnl");
+const BATCH_TRANSFER_FN: &str = "batch_transfer_sbt_conditional";
+
+/// Typed failures for escrow creation, release and cancellation.
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum EscrowError {
+    /// No escrow exists for the requested SBT id.
+    EscrowNotFound = 1,
+    /// An escrow already exists for the requested SBT id.
+    EscrowAlreadyExists = 2,
+    /// The escrow has already been released.
+    AlreadyReleased = 3,
+    /// The conditions blob uses an unknown schema version.
+    UnsupportedConditionsVersion = 4,
+    /// The conditions blob is truncated, has trailing bytes, or exceeds
+    /// `MAX_CONDITIONS`.
+    MalformedConditions = 5,
+    /// A condition tag is not part of the schema.
+    UnknownConditionTag = 6,
+    /// A `RequiredSigner` payload is not a valid `Address` XDR value.
+    InvalidSignerAddress = 7,
+    /// An `Expiry` condition has passed.
+    ConditionExpired = 8,
+    /// A `MinTime` condition has not yet been reached.
+    ConditionNotMet = 9,
+    /// A `RequiredSigner` condition was not authorized by the release call.
+    MissingRequiredSigner = 10,
+    /// The escrow has already been cancelled.
+    AlreadyCancelled = 11,
+    /// The deadline is not in the future at creation time.
+    InvalidDeadline = 12,
+}
 
 /// Persistent entries whose remaining TTL drops below this many ledgers are
 /// extended on access (~5.8 days at 5 seconds per ledger).
@@ -76,12 +117,30 @@ pub enum EscrowCondition {
     RequiredSigner(Address),
 }
 
+/// Lifecycle of an escrow. `Released` and `Cancelled` are terminal.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EscrowStatus {
+    Active,
+    Released,
+    Cancelled,
+}
+
 #[contracttype]
 #[derive(Clone)]
 pub struct EscrowRecord {
+    /// SBT contract that holds the credential.
+    pub sbt_contract: Address,
+    /// Owner at the time of escrow; receives the SBT back on cancellation.
+    pub owner: Address,
     pub escrow_agent: Address,
+    /// Receives the SBT on release.
+    pub recipient: Address,
     pub conditions: Bytes,
-    pub released: bool,
+    /// Unix seconds. Before this, cancellation needs owner and agent; from
+    /// this point onward the owner may cancel alone.
+    pub deadline: u64,
+    pub status: EscrowStatus,
 }
 
 #[contracttype]
@@ -104,29 +163,75 @@ pub trait SbtInterface {
     fn owner_of(env: Env, sbt_id: u64) -> Address;
 }
 
-fn read_u64(bytes: &Bytes, offset: u32) -> u64 {
-    let mut value: u64 = 0;
-    let mut i: u32 = 0;
-    while i < 8 {
-        value = (value << 8) | (bytes.get(offset + i).unwrap() as u64);
-        i += 1;
+/// Mirror of the SBT contract's `TransferCondition`. The XDR encoding must
+/// stay identical to the SBT contract's type.
+#[contracttype]
+#[derive(Clone)]
+pub enum TransferCondition {
+    Always,
+    MinHoldSeconds(u64),
+    NoActiveDelegation,
+}
+
+/// Mirror of the SBT contract's `TransferInstruction`.
+#[contracttype]
+#[derive(Clone)]
+pub struct TransferInstruction {
+    pub to: Address,
+    pub condition: TransferCondition,
+}
+
+/// The subset of the SBT contract's interface this contract calls.
+#[contractclient(name = "SbtClient")]
+pub trait SbtInterface {
+    fn owner_of(env: Env, sbt_id: u64) -> Address;
+    fn batch_transfer_sbt_conditional(
+        env: Env,
+        sbt_ids: Vec<u64>,
+        transfers: Vec<TransferInstruction>,
+    );
+}
+
+fn read_byte(bytes: &Bytes, index: u32) -> Result<u8, EscrowError> {
+    bytes.get(index).ok_or(EscrowError::MalformedConditions)
+}
+
+fn read_u32(bytes: &Bytes, offset: u32) -> Result<u32, EscrowError> {
+    let mut value: u32 = 0;
+    for i in 0..4u32 {
+        value = (value << 8) | u32::from(read_byte(bytes, offset + i)?);
     }
-    value
+    Ok(value)
+}
+
+fn read_u64(bytes: &Bytes, offset: u32) -> Result<u64, EscrowError> {
+    let mut value: u64 = 0;
+    for i in 0..8u32 {
+        value = (value << 8) | u64::from(read_byte(bytes, offset + i)?);
+    }
+    Ok(value)
 }
 
 /// Parse the versioned condition blob into typed conditions.
 ///
-/// Panics on unknown versions, unknown tags, or truncated payloads so that
-/// malformed conditions fail closed rather than being ignored.
-pub fn parse_conditions(env: &Env, conditions: &Bytes) -> Vec<EscrowCondition> {
+/// Returns a typed [`EscrowError`] for every malformed input; never traps on
+/// out-of-range reads.
+pub fn parse_conditions(
+    env: &Env,
+    conditions: &Bytes,
+) -> Result<Vec<EscrowCondition>, EscrowError> {
     let mut parsed: Vec<EscrowCondition> = Vec::new(env);
-    if conditions.len() == 0 {
-        return parsed;
+    if conditions.is_empty() {
+        return Ok(parsed);
     }
 
-    let version = conditions.get(0).unwrap();
-    if version != CONDITIONS_VERSION {
-        panic!("unsupported escrow conditions version");
+    if read_byte(conditions, 0)? != CONDITIONS_VERSION {
+        return Err(EscrowError::UnsupportedConditionsVersion);
+    }
+
+    let count = read_u32(conditions, 1)?;
+    if count > MAX_CONDITIONS {
+        return Err(EscrowError::MalformedConditions);
     }
 
     let count = read_u64(conditions, 1);
@@ -140,14 +245,12 @@ pub fn parse_conditions(env: &Env, conditions: &Bytes) -> Vec<EscrowCondition> {
         offset += 1;
         match tag {
             TAG_EXPIRY => {
-                let t = read_u64(conditions, offset);
+                parsed.push_back(EscrowCondition::Expiry(read_u64(conditions, offset)?));
                 offset += 8;
-                parsed.push_back(EscrowCondition::Expiry(t));
             }
             TAG_MIN_TIME => {
-                let t = read_u64(conditions, offset);
+                parsed.push_back(EscrowCondition::MinTime(read_u64(conditions, offset)?));
                 offset += 8;
-                parsed.push_back(EscrowCondition::MinTime(t));
             }
             TAG_REQUIRED_SIGNER => {
                 let signer = Address::from_xdr(env, &conditions.slice(offset..conditions.len()))
@@ -156,10 +259,10 @@ pub fn parse_conditions(env: &Env, conditions: &Bytes) -> Vec<EscrowCondition> {
                 let consumed = signer.clone().to_xdr(env).len();
                 offset += consumed;
                 parsed.push_back(EscrowCondition::RequiredSigner(signer));
+                offset = end;
             }
-            _ => panic!("unknown escrow condition tag"),
+            _ => return Err(EscrowError::UnknownConditionTag),
         }
-        i += 1;
     }
 
     // Reject bytes appended after the declared conditions (#1087). Without
@@ -185,29 +288,66 @@ pub fn evaluate_conditions(env: &Env, conditions: &Bytes, signers: &Vec<Address>
         match condition {
             EscrowCondition::Expiry(t) => {
                 if now > t {
-                    panic!("escrow condition failed: expired");
+                    return Err(EscrowError::ConditionExpired);
                 }
             }
             EscrowCondition::MinTime(t) => {
                 if now < t {
-                    panic!("escrow condition failed: min time not reached");
+                    return Err(EscrowError::ConditionNotMet);
                 }
             }
             EscrowCondition::RequiredSigner(required) => {
-                let mut found = false;
-                for signer in signers.iter() {
-                    if signer == required {
-                        found = true;
-                        break;
-                    }
-                }
-                if !found {
-                    panic!("escrow condition failed: missing required signer");
+                if !signers.iter().any(|signer| signer == required) {
+                    return Err(EscrowError::MissingRequiredSigner);
                 }
                 required.require_auth();
             }
         }
     }
+
+    Ok(())
+}
+
+/// Move `sbt_id` on `sbt_contract` to `to`.
+///
+/// When `as_escrow` is true the caller is this contract, which owns the SBT
+/// during escrow. The SBT contract requires the current owner's authorization,
+/// so this contract pre-authorizes exactly this invocation first.
+fn move_sbt(env: &Env, sbt_contract: &Address, sbt_id: u64, to: &Address, as_escrow: bool) {
+    let sbt_ids: Vec<u64> = Vec::from_array(env, [sbt_id]);
+    let transfers: Vec<TransferInstruction> = Vec::from_array(
+        env,
+        [TransferInstruction {
+            to: to.clone(),
+            condition: TransferCondition::Always,
+        }],
+    );
+
+    if as_escrow {
+        let args: Vec<Val> = soroban_sdk::vec![
+            env,
+            sbt_ids.clone().into_val(env),
+            transfers.clone().into_val(env)
+        ];
+        let entry = InvokerContractAuthEntry::Contract(SubContractInvocation {
+            context: ContractContext {
+                contract: sbt_contract.clone(),
+                fn_name: Symbol::new(env, BATCH_TRANSFER_FN),
+                args,
+            },
+            sub_invocations: Vec::new(env),
+        });
+        env.authorize_as_current_contract(soroban_sdk::vec![env, entry]);
+    }
+
+    SbtClient::new(env, sbt_contract).batch_transfer_sbt_conditional(&sbt_ids, &transfers);
+}
+
+fn load_record(env: &Env, sbt_id: u64) -> EscrowRecord {
+    env.storage()
+        .persistent()
+        .get(&DataKey::Escrow(sbt_id))
+        .unwrap_or_else(|| panic_with_error!(env, EscrowError::EscrowNotFound))
 }
 
 fn extend_escrow_ttl(env: &Env, key: &DataKey) {
@@ -246,8 +386,6 @@ impl EscrowContract {
     pub fn escrow_sbt(env: Env, sbt_id: u64, escrow_agent: Address, conditions: Bytes) {
         ensure_not_paused(&env);
         escrow_agent.require_auth();
-        // Validate the schema up front; panics on malformed conditions.
-        let _ = parse_conditions(&env, &conditions);
 
         let sbt_contract: Address = env
             .storage()
@@ -267,9 +405,13 @@ impl EscrowContract {
         }
 
         let record = EscrowRecord {
-            escrow_agent,
+            sbt_contract: sbt_contract.clone(),
+            owner: owner.clone(),
+            escrow_agent: escrow_agent.clone(),
+            recipient,
             conditions,
-            released: false,
+            deadline,
+            status: EscrowStatus::Active,
         };
         env.storage().persistent().set(&key, &record);
         extend_escrow_ttl(&env, &key);
@@ -287,8 +429,9 @@ impl EscrowContract {
         record
     }
 
-    /// Release credentials for `sbt_id`. Every stored condition is evaluated
-    /// on-chain before the release is recorded.
+    /// Release the SBT for `sbt_id` to its recipient. Every stored condition
+    /// is evaluated on-chain first, and the status change and the transfer
+    /// succeed or fail together.
     pub fn atomic_release_credentials(env: Env, sbt_id: u64, signers: Vec<Address>) {
         ensure_not_paused(&env);
         let key = DataKey::Escrow(sbt_id);
@@ -299,12 +442,29 @@ impl EscrowContract {
             .expect("escrow not found");
         extend_escrow_ttl(&env, &key);
 
-        if record.released {
-            panic!("escrow already released");
+    /// Cancel an active escrow and return the SBT to its owner.
+    ///
+    /// Before the deadline the owner and the escrow agent must both
+    /// authorize. From the deadline onward the owner may cancel alone.
+    pub fn cancel_escrow(env: Env, sbt_id: u64) {
+        let mut record = load_record(&env, sbt_id);
+        match record.status {
+            EscrowStatus::Active => {}
+            EscrowStatus::Released => panic_with_error!(&env, EscrowError::AlreadyReleased),
+            EscrowStatus::Cancelled => panic_with_error!(&env, EscrowError::AlreadyCancelled),
         }
 
-        record.escrow_agent.require_auth();
-        evaluate_conditions(&env, &record.conditions, &signers);
+        record.owner.require_auth();
+        if env.ledger().timestamp() < record.deadline {
+            record.escrow_agent.require_auth();
+        }
+
+        record.status = EscrowStatus::Cancelled;
+        env.storage()
+            .persistent()
+            .set(&DataKey::Escrow(sbt_id), &record);
+
+        move_sbt(&env, &record.sbt_contract, sbt_id, &record.owner, true);
 
         record.released = true;
         env.storage().persistent().set(&key, &record);
@@ -421,19 +581,86 @@ mod test {
                     push_u64(&mut bytes, *t);
                 }
                 EscrowCondition::RequiredSigner(addr) => {
+                    let xdr = addr.clone().to_xdr(env);
                     bytes.push_back(TAG_REQUIRED_SIGNER);
-                    bytes.append(&addr.to_xdr(env));
+                    push_u32(&mut bytes, xdr.len());
+                    bytes.append(&xdr);
                 }
             }
         }
         bytes
     }
 
-    fn push_u64(bytes: &mut Bytes, value: u64) {
-        let mut i = 0;
-        while i < 8 {
-            bytes.push_back(((value >> (56 - i * 8)) & 0xff) as u8);
-            i += 1;
+    /// Build a blob with one `RequiredSigner` whose payload is `payload`.
+    fn raw_signer_blob(env: &Env, payload: &Bytes) -> Bytes {
+        let mut bytes = Bytes::new(env);
+        bytes.push_back(CONDITIONS_VERSION);
+        push_u32(&mut bytes, 1);
+        bytes.push_back(TAG_REQUIRED_SIGNER);
+        push_u32(&mut bytes, payload.len());
+        bytes.append(payload);
+        bytes
+    }
+
+    /// Escrow, the real SBT contract, and one minted credential.
+    struct Fixture {
+        env: Env,
+        escrow: Address,
+        sbt: Address,
+        sbt_id: u64,
+        owner: Address,
+        agent: Address,
+        recipient: Address,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let env = Env::default();
+            // The SBT owner authorizes the custody transfer as a nested call
+            // from the escrow contract, so non-root auth must be mocked.
+            env.mock_all_auths_allowing_non_root_auth();
+            env.ledger().set_timestamp(100);
+            let escrow = env.register(EscrowContract, ());
+            let sbt = env.register(sbt::SbtContract, ());
+            let admin = Address::generate(&env);
+            let owner = Address::generate(&env);
+            let agent = Address::generate(&env);
+            let recipient = Address::generate(&env);
+            let sbt_client = sbt::SbtContractClient::new(&env, &sbt);
+            sbt_client.initialize(&admin);
+            let sbt_id = sbt_client.mint(&owner, &String::from_str(&env, "credential"));
+            Self {
+                env,
+                escrow,
+                sbt,
+                sbt_id,
+                owner,
+                agent,
+                recipient,
+            }
+        }
+
+        fn escrow(&self) -> EscrowContractClient<'_> {
+            EscrowContractClient::new(&self.env, &self.escrow)
+        }
+
+        fn sbt(&self) -> sbt::SbtContractClient<'_> {
+            sbt::SbtContractClient::new(&self.env, &self.sbt)
+        }
+
+        fn create(&self, deadline: u64, conditions: &Bytes) {
+            self.escrow().escrow_sbt(
+                &self.sbt,
+                &self.sbt_id,
+                &self.agent,
+                &self.recipient,
+                &deadline,
+                conditions,
+            );
+        }
+
+        fn holder(&self) -> Address {
+            self.sbt().owner_of(&self.sbt_id)
         }
     }
 
@@ -472,7 +699,7 @@ mod test {
         let env = Env::default();
         let conditions = Bytes::new(&env);
         let signers: Vec<Address> = Vec::new(&env);
-        evaluate_conditions(&env, &conditions, &signers);
+        assert_eq!(evaluate_conditions(&env, &conditions, &signers), Ok(()));
     }
 
     #[test]
@@ -515,31 +742,33 @@ mod test {
     #[test]
     fn expiry_condition_enforced() {
         let env = Env::default();
-        env.ledger().set_timestamp(100);
         let conditions = encode(&env, &[EscrowCondition::Expiry(200)]);
         let signers: Vec<Address> = Vec::new(&env);
-        evaluate_conditions(&env, &conditions, &signers);
+
+        env.ledger().set_timestamp(100);
+        assert_eq!(evaluate_conditions(&env, &conditions, &signers), Ok(()));
 
         env.ledger().set_timestamp(300);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            evaluate_conditions(&env, &conditions, &signers);
-        }));
-        assert!(result.is_err());
+        assert_eq!(
+            evaluate_conditions(&env, &conditions, &signers),
+            Err(EscrowError::ConditionExpired)
+        );
     }
 
     #[test]
     fn min_time_condition_enforced() {
         let env = Env::default();
-        env.ledger().set_timestamp(100);
         let conditions = encode(&env, &[EscrowCondition::MinTime(200)]);
         let signers: Vec<Address> = Vec::new(&env);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            evaluate_conditions(&env, &conditions, &signers);
-        }));
-        assert!(result.is_err());
+
+        env.ledger().set_timestamp(100);
+        assert_eq!(
+            evaluate_conditions(&env, &conditions, &signers),
+            Err(EscrowError::ConditionNotMet)
+        );
 
         env.ledger().set_timestamp(250);
-        evaluate_conditions(&env, &conditions, &signers);
+        assert_eq!(evaluate_conditions(&env, &conditions, &signers), Ok(()));
     }
 
     #[test]

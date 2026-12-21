@@ -3,6 +3,8 @@
 #[cfg(test)]
 mod atomic_release_tests;
 #[cfg(test)]
+mod escrow_proof_tests;
+#[cfg(test)]
 mod recovery_tests;
 #[cfg(test)]
 mod delegation_tests;
@@ -59,6 +61,11 @@ pub const MAX_COMPOSITION_DEPTH: u32 = 8;
 /// Maximum number of credentials accepted per `atomic_release_credentials` call
 /// (issue #781). Keeps the batch within per-transaction compute budget.
 pub const MAX_CREDENTIAL_BATCH: u32 = 50;
+
+/// Length in bytes of an escrow commitment: a SHA-256 digest (issue #1094).
+pub const ESCROW_COMMITMENT_LEN: u32 = 32;
+/// Maximum length of an escrow release proof, in bytes (issue #1094).
+pub const MAX_ESCROW_PROOF_LEN: u32 = 256;
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -527,7 +534,10 @@ impl SbtContract {
 
     // ---- #46: SBT Escrow for Conditional Transfer ----
 
-    /// Place an SBT in escrow with conditions for release.
+    /// Place an SBT in escrow with a release commitment.
+    ///
+    /// `conditions` must be the 32-byte SHA-256 digest of the release proof
+    /// (see `release_sbt_from_escrow`).
     pub fn escrow_sbt(env: Env, sbt_id: u64, escrow_agent: Address, conditions: Bytes) -> u64 {
         let owner = Self::require_owner(&env, sbt_id);
 
@@ -539,6 +549,9 @@ impl SbtContract {
 
         if env.storage().persistent().has(&DataKey::Escrow(sbt_id)) {
             panic_with_error!(&env, SbtError::AlreadyInEscrow);
+        }
+        if conditions.len() != ESCROW_COMMITMENT_LEN {
+            panic_with_error!(&env, SbtError::InvalidCommitment);
         }
 
         let escrow_id: u64 = env
@@ -569,9 +582,14 @@ impl SbtContract {
         escrow_id
     }
 
-    /// Release an SBT from escrow after conditions are satisfied.
+    /// Release an SBT from escrow by presenting its release proof.
+    ///
+    /// The proof is the preimage of the escrow's commitment: `sha256(proof)`
+    /// must equal the 32-byte `conditions` stored by `escrow_sbt`. A proof is
+    /// 1 to `MAX_ESCROW_PROOF_LEN` bytes. The escrow agent must authorize the
+    /// call. An escrow releases at most once, so a replayed proof is rejected.
     pub fn release_sbt_from_escrow(env: Env, sbt_id: u64, proof: Bytes) {
-        let escrow: EscrowRecord = env
+        let mut escrow: EscrowRecord = env
             .storage()
             .persistent()
             .get(&DataKey::Escrow(sbt_id))
@@ -579,19 +597,28 @@ impl SbtContract {
 
         escrow.escrow_agent.require_auth();
 
+        if escrow.released {
+            panic_with_error!(&env, SbtError::CredentialAlreadyReleased);
+        }
         if proof.is_empty() {
-            panic_with_error!(&env, SbtError::EscrowConditionsNotMet);
+            panic_with_error!(&env, SbtError::EmptyProof);
+        }
+        if proof.len() > MAX_ESCROW_PROOF_LEN {
+            panic_with_error!(&env, SbtError::ProofTooLarge);
         }
 
-        let mut updated_escrow = escrow.clone();
-        updated_escrow.released = true;
+        let digest: Bytes = env.crypto().sha256(&proof).into();
+        if digest != escrow.conditions {
+            panic_with_error!(&env, SbtError::InvalidProof);
+        }
 
+        escrow.released = true;
         env.storage()
             .persistent()
-            .set(&DataKey::Escrow(sbt_id), &updated_escrow);
+            .set(&DataKey::Escrow(sbt_id), &escrow);
 
         env.events()
-            .publish((ESCROW_RELEASED_TOPIC,), (updated_escrow.escrow_id, sbt_id));
+            .publish((ESCROW_RELEASED_TOPIC,), (escrow.escrow_id, sbt_id));
     }
 
     /// Releases multiple escrowed credentials in one atomic invocation.
