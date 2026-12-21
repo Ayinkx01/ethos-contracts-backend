@@ -33,9 +33,9 @@ client.set_vesting_schedule(
 client.trigger_release(&vault_id);
 
 // 4. Beneficiary claims each year (first claim only possible after cliff)
-client.claim_vested_installment(&vault_id); // year 1: 250 XLM
+client.claim_vested_installment(&vault_id, &beneficiary); // year 1: 250 XLM
 // ... one year later ...
-client.claim_vested_installment(&vault_id); // year 2: 250 XLM
+client.claim_vested_installment(&vault_id, &beneficiary); // year 2: 250 XLM
 ```
 
 ## API Reference
@@ -73,10 +73,12 @@ Returns the attached schedule, or `None` if none exists.
 ### `claim_vested_installment`
 
 ```rust
-fn claim_vested_installment(env: Env, vault_id: u64) -> Result<i128, ContractError>
+fn claim_vested_installment(env: Env, vault_id: u64, caller: Address) -> Result<i128, ContractError>
 ```
 
 Claims all installments that have become available since the last claim. Returns the total amount transferred.
+
+The `caller` must be the vault owner or the beneficiary, and must authorise the call. Other callers are rejected with `NotBeneficiary`. See [Payout trigger policy](payout-trigger-policy.md).
 
 Constraints:
 - Vault must be `Released`.
@@ -136,7 +138,7 @@ client.set_beneficiaries(&vault_id, &owner, &entries);
 client.set_vesting_schedule(&vault_id, &owner, &start, &interval, &4u32);
 
 // Each claim splits the installment: 60% to ben_a, 40% to ben_b
-client.claim_vested_installment(&vault_id);
+client.claim_vested_installment(&vault_id, &beneficiary);
 ```
 
 ## Vesting Reversal (Issue #548)
@@ -236,7 +238,7 @@ fn get_vesting_catchup(env: Env, vault_id: u64) -> Option<VestingCatchUpConfig>
 ### `claim_catchup_vesting`
 
 ```rust
-fn claim_catchup_vesting(env: Env, vault_id: u64) -> Result<i128, ContractError>
+fn claim_catchup_vesting(env: Env, vault_id: u64, caller: Address) -> Result<i128, ContractError>
 ```
 
 Claims all unlocked-but-unclaimed installments at once. If `max_catchup_installments` is set, at most that many missed installments are claimed per call.
@@ -280,7 +282,7 @@ fn get_vesting_bonus(env: Env, vault_id: u64) -> Option<VestingBonusConfig>
 ### `claim_with_bonus`
 
 ```rust
-fn claim_with_bonus(env: Env, vault_id: u64) -> Result<i128, ContractError>
+fn claim_with_bonus(env: Env, vault_id: u64, caller: Address) -> Result<i128, ContractError>
 ```
 
 Claims available installments. If all claimable installments are within the on-time window, a bonus of `bonus_bps / 10_000` is added on top of the base payout. If the vault balance cannot cover the bonus, the base amount is paid without bonus.

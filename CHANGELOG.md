@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Require beneficiary authorisation in `claim_beneficiary_vesting` (#1059)
+- Final beneficiary vesting installment pays only the beneficiary's share, not the whole vault balance (#1060)
+- Vesting bonus arithmetic uses checked operations and returns `InvalidAmount` on overflow (#1061)
+- Zero-value bonus claims are rejected; the unreachable fallback balance guard was removed (#1062)
+
 ### Added
 - Add CI guard `scripts/check_datakey_unused.sh` that fails when a `DataKey` variant has no reference (#1075)
 - Implement vault governance features (#615) (#670)
@@ -233,6 +239,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 - Verify and enforce playground/production storage isolation
+- Escrow: require the required-signer address to authorize release (#1083)
+- Escrow: reject `escrow_sbt` for an id that already has an escrow (#1084)
+- Escrow: verify SBT existence and owner authorization on escrow creation (#1085)
+- Escrow: extend persistent TTL on escrow writes and reads (#1086)
 
 ### Removed
 - Remove 18 `DataKey` variants that no code referenced: `VaultMetadata`, `ParentVault`, `PendingMultiSigThreshold`, `CheckInHistory`, `CheckInNonce`, `BeneficiaryIdentityOracle`, `BeneficiaryIdentityVerification`, `BeneficiaryPoolAlloc`, `BeneficiaryVestingCount`, `BeneficiaryAuctionBid`, `BatchFlushInterval`, `BatchLastFlush`, `VaultConfigTemplateCount`, `VaultConfigTemplate`, `VaultTemplateRef`, `MerkleLeaf`, `MerkleLeafCount`, `MerkleRoot` (#1075)

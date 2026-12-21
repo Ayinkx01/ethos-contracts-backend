@@ -10,16 +10,37 @@
 //! * `unallocated` is protocol value that arrived while no principal was
 //!   deposited. No vault has a claim on it, so it is never credited later.
 //! * A harvest compares the protocol value with
-//!   `total_principal + outstanding + unallocated`. Any surplus is credited to
-//!   vaults pro rata to principal through a cumulative index. A vault's share
-//!   therefore never depends on when other vaults act.
+//!   `total_principal + outstanding + unallocated` (the *backing*). Any surplus
+//!   is credited to vaults pro rata to principal through a cumulative index. A
+//!   vault's share therefore never depends on when other vaults act.
 //! * Harvesting runs before every principal change, so a new deposit does not
 //!   earn yield that accrued before it arrived.
-//! * A protocol loss (value below the backing) credits nothing. It is not
-//!   socialised here: claims fail with [`YieldError::InsufficientLiquidity`]
-//!   until the protocol recovers.
 //! * Rounding is always downward. Per-vault shares sum to at most
 //!   `outstanding`, and the difference is dust that stays in the protocol.
+//!
+//! Gain cap (#1114): one harvest records at most [`MAX_HARVEST_GAIN`], and
+//! never more than the cumulative index can hold. The excess is not lost. It
+//! stays in the protocol value, so the next harvest records it.
+//!
+//! Loss policy (#1113): a protocol value below the backing is a loss. The next
+//! harvest recognises it and writes it down, in this order:
+//! 1. `outstanding` yield, pro rata to each vault's accrued yield;
+//! 2. principal, pro rata to each vault's principal (rounding units go to the
+//!    lowest vault ids first);
+//! 3. `unallocated` value.
+//!
+//! Written-down amounts are permanent. A later recovery of protocol value is
+//! credited as yield to the remaining principal; it does not restore principal
+//! that was written down. Losses are visible through
+//! [`YieldManager::realized_losses`].
+//!
+//! Harvest failures (#1114): when a harvest fails (for example, the protocol
+//! cannot report its value), deposits, withdrawals and claims still proceed on
+//! the last recognised index. Gains and losses that the failed harvest would
+//! have recorded are recognised by the next successful harvest. Until then, a
+//! depositor can share in gain that accrued before the deposit, a withdrawal
+//! forfeits its share of that gain, and a withdrawal can be paid at nominal
+//! value while a loss is still unrecognised.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -28,6 +49,11 @@ const BPS_DENOMINATOR: u128 = 10_000;
 const SECONDS_PER_YEAR: u128 = 365 * 86_400;
 /// Fixed-point scale for the per-unit-principal yield index.
 const INDEX_SCALE: u128 = 1_000_000_000_000_000_000;
+
+/// Largest gain a single harvest records. It is derived from the scale so
+/// that one harvest's index step always fits in `u128`. Any excess is
+/// recorded by a later harvest (see the module docs).
+pub const MAX_HARVEST_GAIN: u128 = u128::MAX / INDEX_SCALE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum YieldError {
@@ -162,12 +188,22 @@ impl Position {
         let delta = index
             .checked_sub(self.index_snapshot)
             .ok_or(YieldError::Overflow)?;
-        Ok(self
-            .principal
-            .checked_mul(delta)
-            .ok_or(YieldError::Overflow)?
-            / INDEX_SCALE)
+        mul_div_floor(self.principal, delta, INDEX_SCALE)
     }
+}
+
+/// What a single harvest recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Adjustment {
+    /// Protocol value equalled the backing. Nothing changed.
+    None,
+    /// Gain credited to vaults. The amount is what was actually distributed.
+    Credited(u128),
+    /// Gain recorded as unallocated, because no principal was deposited.
+    Unallocated(u128),
+    /// Loss written down across outstanding yield, principal and unallocated
+    /// value, in that order.
+    Loss(u128),
 }
 
 /// Tracks vault principal and yield on top of a [`YieldProtocol`].
@@ -179,6 +215,7 @@ pub struct YieldManager<P: YieldProtocol> {
     outstanding: u128,
     unallocated: u128,
     index: u128,
+    realized_losses: u128,
 }
 
 impl<P: YieldProtocol> YieldManager<P> {
@@ -190,6 +227,7 @@ impl<P: YieldProtocol> YieldManager<P> {
             outstanding: 0,
             unallocated: 0,
             index: 0,
+            realized_losses: 0,
         }
     }
 
@@ -198,7 +236,7 @@ impl<P: YieldProtocol> YieldManager<P> {
         if amount == 0 {
             return Err(YieldError::ZeroAmount);
         }
-        self.harvest(now)?;
+        self.harvest_best_effort(now);
         self.protocol.deposit(now, amount)?;
 
         let index = self.index;
@@ -226,7 +264,7 @@ impl<P: YieldProtocol> YieldManager<P> {
         if amount == 0 {
             return Err(YieldError::ZeroAmount);
         }
-        self.harvest(now)?;
+        self.harvest_best_effort(now);
 
         let index = self.index;
         let mut position = *self
@@ -251,43 +289,26 @@ impl<P: YieldProtocol> YieldManager<P> {
         Ok(())
     }
 
-    /// Measures the protocol value and credits any surplus to vaults.
-    /// Returns the amount credited to vaults in this call.
+    /// Measures the protocol value, then credits any surplus to vaults or
+    /// writes any shortfall down. Returns the amount credited to vaults in
+    /// this call. See [`Self::harvest_detailed`] for losses and other outcomes.
     pub fn harvest(&mut self, now: u64) -> Result<u128, YieldError> {
+        Ok(match self.harvest_detailed(now)? {
+            Adjustment::Credited(amount) => amount,
+            Adjustment::None | Adjustment::Unallocated(_) | Adjustment::Loss(_) => 0,
+        })
+    }
+
+    /// Like [`Self::harvest`], but reports what was recorded. A failed harvest
+    /// records nothing: every path commits only after all arithmetic succeeds.
+    pub fn harvest_detailed(&mut self, now: u64) -> Result<Adjustment, YieldError> {
         let value = self.protocol.value(now)?;
-        let backing = self
-            .total_principal
-            .checked_add(self.outstanding)
-            .and_then(|v| v.checked_add(self.unallocated))
-            .ok_or(YieldError::Overflow)?;
-        let gain = value.saturating_sub(backing);
-        if gain == 0 {
-            return Ok(0);
+        let backing = self.backing()?;
+        match value.cmp(&backing) {
+            std::cmp::Ordering::Greater => self.credit_gain(value - backing),
+            std::cmp::Ordering::Less => self.socialise_loss(backing - value),
+            std::cmp::Ordering::Equal => Ok(Adjustment::None),
         }
-        if self.total_principal == 0 {
-            self.unallocated = self
-                .unallocated
-                .checked_add(gain)
-                .ok_or(YieldError::Overflow)?;
-            return Ok(0);
-        }
-
-        let index_delta =
-            gain.checked_mul(INDEX_SCALE).ok_or(YieldError::Overflow)? / self.total_principal;
-        let distributed = index_delta
-            .checked_mul(self.total_principal)
-            .ok_or(YieldError::Overflow)?
-            / INDEX_SCALE;
-
-        self.index = self
-            .index
-            .checked_add(index_delta)
-            .ok_or(YieldError::Overflow)?;
-        self.outstanding = self
-            .outstanding
-            .checked_add(distributed)
-            .ok_or(YieldError::Overflow)?;
-        Ok(distributed)
     }
 
     /// Pays out `amount` of accrued yield to `vault_id`.
@@ -303,7 +324,7 @@ impl<P: YieldProtocol> YieldManager<P> {
         if amount == 0 {
             return Err(YieldError::ZeroAmount);
         }
-        self.harvest(now)?;
+        self.harvest_best_effort(now);
 
         let index = self.index;
         let mut position = *self
@@ -364,9 +385,220 @@ impl<P: YieldProtocol> YieldManager<P> {
         self.unallocated
     }
 
+    /// Total loss recognised by harvests over the manager's lifetime.
+    pub fn realized_losses(&self) -> u128 {
+        self.realized_losses
+    }
+
     pub fn protocol(&self) -> &P {
         &self.protocol
     }
+
+    /// Everything the books claim the protocol holds.
+    fn backing(&self) -> Result<u128, YieldError> {
+        self.total_principal
+            .checked_add(self.outstanding)
+            .and_then(|v| v.checked_add(self.unallocated))
+            .ok_or(YieldError::Overflow)
+    }
+
+    /// Harvest for an operation that must not be blocked by a failing
+    /// harvest. If the harvest fails, the operation proceeds on the last
+    /// recognised index (see the module docs).
+    fn harvest_best_effort(&mut self, now: u64) {
+        // A failed harvest commits nothing, so ignoring the error is safe.
+        let _ = self.harvest_detailed(now);
+    }
+
+    /// Records a gain of `gain`, up to [`MAX_HARVEST_GAIN`] and up to what the
+    /// index can still hold. The rest is left for a later harvest.
+    fn credit_gain(&mut self, gain: u128) -> Result<Adjustment, YieldError> {
+        let gain = gain.min(MAX_HARVEST_GAIN);
+        if self.total_principal == 0 {
+            self.unallocated = self
+                .unallocated
+                .checked_add(gain)
+                .ok_or(YieldError::Overflow)?;
+            return Ok(Adjustment::Unallocated(gain));
+        }
+
+        let recorded = gain.min(self.max_index_gain());
+        if recorded == 0 {
+            return Ok(Adjustment::None);
+        }
+        let index_delta = mul_div_floor(recorded, INDEX_SCALE, self.total_principal)?;
+        let distributed = mul_div_floor(index_delta, self.total_principal, INDEX_SCALE)?;
+
+        let index = self
+            .index
+            .checked_add(index_delta)
+            .ok_or(YieldError::Overflow)?;
+        let outstanding = self
+            .outstanding
+            .checked_add(distributed)
+            .ok_or(YieldError::Overflow)?;
+        self.index = index;
+        self.outstanding = outstanding;
+        Ok(Adjustment::Credited(distributed))
+    }
+
+    /// Largest gain whose index step keeps the cumulative index inside `u128`.
+    fn max_index_gain(&self) -> u128 {
+        let room = u128::MAX - self.index;
+        mul_div_floor(room, self.total_principal, INDEX_SCALE).unwrap_or(u128::MAX)
+    }
+
+    /// Writes `loss` down across outstanding yield, then principal, then
+    /// unallocated value. Every position is settled first, so the yield a
+    /// vault has earned up to the last index is reduced before its principal.
+    fn socialise_loss(&mut self, loss: u128) -> Result<Adjustment, YieldError> {
+        let index = self.index;
+        let mut settled: Vec<(u64, Position)> = Vec::with_capacity(self.positions.len());
+        let mut accrued_total: u128 = 0;
+        for (&id, position) in &self.positions {
+            let mut position = *position;
+            position.settle(index)?;
+            accrued_total = accrued_total
+                .checked_add(position.accrued)
+                .ok_or(YieldError::Overflow)?;
+            settled.push((id, position));
+        }
+
+        let from_yield = loss.min(self.outstanding);
+        let from_principal = (loss - from_yield).min(self.total_principal);
+        let from_unallocated = loss - from_yield - from_principal;
+        if from_unallocated > self.unallocated {
+            // Unreachable: the loss is at most the backing, which is the sum
+            // of these three buckets.
+            return Err(YieldError::Overflow);
+        }
+
+        // Per-vault yield write-down. Any part of `from_yield` beyond the
+        // accrued total sits as dust in `outstanding` and needs no owner.
+        let accrued: Vec<u128> = settled.iter().map(|(_, p)| p.accrued).collect();
+        let yield_cuts = pro_rata_shares(&accrued, accrued_total, from_yield.min(accrued_total))?;
+
+        let principals: Vec<u128> = settled.iter().map(|(_, p)| p.principal).collect();
+        let principal_cuts = pro_rata_shares(&principals, self.total_principal, from_principal)?;
+
+        let mut updated: BTreeMap<u64, Position> = BTreeMap::new();
+        for (((id, mut position), yield_cut), principal_cut) in
+            settled.into_iter().zip(yield_cuts).zip(principal_cuts)
+        {
+            position.accrued = position
+                .accrued
+                .checked_sub(yield_cut)
+                .ok_or(YieldError::Overflow)?;
+            position.principal = position
+                .principal
+                .checked_sub(principal_cut)
+                .ok_or(YieldError::Overflow)?;
+            updated.insert(id, position);
+        }
+
+        let outstanding = self
+            .outstanding
+            .checked_sub(from_yield)
+            .ok_or(YieldError::Overflow)?;
+        let total_principal = self
+            .total_principal
+            .checked_sub(from_principal)
+            .ok_or(YieldError::Overflow)?;
+        let unallocated = self
+            .unallocated
+            .checked_sub(from_unallocated)
+            .ok_or(YieldError::Overflow)?;
+        let realized_losses = self
+            .realized_losses
+            .checked_add(loss)
+            .ok_or(YieldError::Overflow)?;
+
+        self.positions = updated;
+        self.outstanding = outstanding;
+        self.total_principal = total_principal;
+        self.unallocated = unallocated;
+        self.realized_losses = realized_losses;
+        Ok(Adjustment::Loss(loss))
+    }
+}
+
+/// Splits `target` across `weights` in proportion to each weight, rounding
+/// down. The units left over go to the first entries whose share can still
+/// grow, so the shares sum to exactly `target`. Requires `target <= total`,
+/// where `total` is the sum of `weights`.
+fn pro_rata_shares(weights: &[u128], total: u128, target: u128) -> Result<Vec<u128>, YieldError> {
+    if target == 0 {
+        return Ok(vec![0; weights.len()]);
+    }
+    let mut shares = Vec::with_capacity(weights.len());
+    let mut assigned: u128 = 0;
+    for &weight in weights {
+        let share = mul_div_floor(weight, target, total)?;
+        assigned = assigned.checked_add(share).ok_or(YieldError::Overflow)?;
+        shares.push(share);
+    }
+    let mut remainder = target.checked_sub(assigned).ok_or(YieldError::Overflow)?;
+    for (share, &weight) in shares.iter_mut().zip(weights) {
+        if remainder == 0 {
+            break;
+        }
+        if *share < weight {
+            *share += 1;
+            remainder -= 1;
+        }
+    }
+    if remainder != 0 {
+        return Err(YieldError::Overflow);
+    }
+    Ok(shares)
+}
+
+/// `a * b / d`, rounded down, without an intermediate overflow. Fails with
+/// [`YieldError::Overflow`] when `d` is zero or the quotient does not fit in
+/// `u128`.
+fn mul_div_floor(a: u128, b: u128, d: u128) -> Result<u128, YieldError> {
+    if d == 0 {
+        return Err(YieldError::Overflow);
+    }
+    if let Some(product) = a.checked_mul(b) {
+        return Ok(product / d);
+    }
+    let (hi, lo) = wide_mul(a, b);
+    if hi >= d {
+        return Err(YieldError::Overflow);
+    }
+    // Restoring division of the 256-bit value (hi, lo) by d. Since hi < d the
+    // quotient fits in u128.
+    let mut rem = hi;
+    let mut quo: u128 = 0;
+    for bit in (0..128u32).rev() {
+        let carry = rem >> 127;
+        rem = (rem << 1) | ((lo >> bit) & 1);
+        quo <<= 1;
+        if carry == 1 || rem >= d {
+            // When `carry` is set, the true remainder is `rem + 2^128 - d`,
+            // which is below `d`, so wrapping subtraction gives it exactly.
+            rem = rem.wrapping_sub(d);
+            quo |= 1;
+        }
+    }
+    Ok(quo)
+}
+
+/// Full 256-bit product of `a` and `b`, as `(high, low)` 128-bit halves.
+fn wide_mul(a: u128, b: u128) -> (u128, u128) {
+    const MASK: u128 = u64::MAX as u128;
+    let (a_lo, a_hi) = (a & MASK, a >> 64);
+    let (b_lo, b_hi) = (b & MASK, b >> 64);
+    let ll = a_lo * b_lo;
+    let lh = a_lo * b_hi;
+    let hl = a_hi * b_lo;
+    let hh = a_hi * b_hi;
+    let mid = (ll >> 64) + (lh & MASK) + (hl & MASK);
+    // `mid << 64` drops the bits above 128, which carry into `hi` below.
+    let lo = (ll & MASK) | (mid << 64);
+    let hi = hh + (lh >> 64) + (hl >> 64) + (mid >> 64);
+    (hi, lo)
 }
 
 #[cfg(test)]
@@ -401,6 +633,31 @@ mod tests {
 
         fn value(&mut self, _now: u64) -> Result<u128, YieldError> {
             Ok(self.value)
+        }
+    }
+
+    /// A [`StaticProtocol`] whose value reads can be made to fail, to model a
+    /// harvest that cannot complete.
+    #[derive(Debug, Default)]
+    struct FlakyProtocol {
+        inner: StaticProtocol,
+        fail_value: bool,
+    }
+
+    impl YieldProtocol for FlakyProtocol {
+        fn deposit(&mut self, now: u64, amount: u128) -> Result<(), YieldError> {
+            self.inner.deposit(now, amount)
+        }
+
+        fn withdraw(&mut self, now: u64, amount: u128) -> Result<(), YieldError> {
+            self.inner.withdraw(now, amount)
+        }
+
+        fn value(&mut self, now: u64) -> Result<u128, YieldError> {
+            if self.fail_value {
+                return Err(YieldError::Overflow);
+            }
+            self.inner.value(now)
         }
     }
 
@@ -523,41 +780,147 @@ mod tests {
     }
 
     #[test]
-    fn protocol_loss_credits_nothing_and_recovery_credits_only_new_gain() -> Result<(), YieldError>
-    {
+    fn loss_is_written_down_and_recovery_is_credited_to_remaining_principal(
+    ) -> Result<(), YieldError> {
         let mut m = YieldManager::new(StaticProtocol::default());
         m.deposit(1, 1_000, 0)?;
 
         m.protocol.value = 900;
         assert_eq!(m.harvest(1)?, 0);
         assert_eq!(m.outstanding_yield(), 0);
+        assert_eq!(m.position(1).expect("position must exist").principal, 900);
+        assert_eq!(m.total_principal(), 900);
+        assert_eq!(m.realized_losses(), 100);
 
-        // Value must climb back above principal before anything is credited.
+        // Recovery is a gain on the written-down principal, not a restore.
+        // 200 spread over 900 of principal rounds down to 199.
         m.protocol.value = 1_100;
-        assert_eq!(m.harvest(2)?, 100);
-        assert_eq!(m.pending_yield(1)?, 100);
+        assert_eq!(m.harvest(2)?, 199);
+        assert_eq!(m.pending_yield(1)?, 199);
+        assert_eq!(m.realized_losses(), 100);
         Ok(())
     }
 
     #[test]
-    fn claim_fails_when_protocol_cannot_pay() -> Result<(), YieldError> {
+    fn loss_is_socialised_pro_rata_to_principal() -> Result<(), YieldError> {
+        let mut m = YieldManager::new(StaticProtocol::default());
+        m.deposit(1, 1_000, 0)?;
+        m.deposit(2, 3_000, 0)?;
+
+        m.protocol.value = 3_200;
+        assert_eq!(m.harvest_detailed(1)?, Adjustment::Loss(800));
+
+        // 800 across 4_000 of principal: 200 to vault 1, 600 to vault 2.
+        assert_eq!(m.position(1).expect("position must exist").principal, 800);
+        assert_eq!(m.position(2).expect("position must exist").principal, 2_400);
+        assert_eq!(m.total_principal(), 3_200);
+        assert_eq!(m.realized_losses(), 800);
+        Ok(())
+    }
+
+    #[test]
+    fn loss_is_absorbed_by_outstanding_yield_before_principal() -> Result<(), YieldError> {
+        let mut m = YieldManager::new(StaticProtocol::default());
+        m.deposit(1, 1_000, 0)?;
+        m.protocol.value = 1_050;
+        assert_eq!(m.harvest_detailed(1)?, Adjustment::Credited(50));
+
+        m.protocol.value = 1_000;
+        assert_eq!(m.harvest_detailed(2)?, Adjustment::Loss(50));
+        assert_eq!(m.outstanding_yield(), 0);
+        assert_eq!(m.pending_yield(1)?, 0);
+        assert_eq!(m.position(1).expect("position must exist").principal, 1_000);
+        assert_eq!(m.total_principal(), 1_000);
+        Ok(())
+    }
+
+    #[test]
+    fn value_drop_followed_by_withdrawals_pays_out_written_down_principal(
+    ) -> Result<(), YieldError> {
+        let mut m = YieldManager::new(StaticProtocol::default());
+        m.deposit(1, 1_000, 0)?;
+        m.deposit(2, 3_000, 0)?;
+        m.protocol.value = 3_200;
+
+        // The first withdrawal harvests, which writes down 800 of principal.
+        m.withdraw(1, 800, 1)?;
+        assert_eq!(
+            m.withdraw(1, 1, 1),
+            Err(YieldError::InsufficientPrincipal),
+            "vault 1 can no longer withdraw its nominal 1_000"
+        );
+        m.withdraw(2, 2_400, 1)?;
+
+        assert_eq!(m.protocol().value, 0);
+        assert_eq!(m.total_principal(), 0);
+        assert_eq!(m.outstanding_yield(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn loss_shares_sum_exactly_to_the_loss() -> Result<(), YieldError> {
+        let mut m = YieldManager::new(StaticProtocol::default());
+        m.deposit(1, 1, 0)?;
+        m.deposit(2, 1, 0)?;
+        m.deposit(3, 1, 0)?;
+
+        m.protocol.value = 1;
+        assert_eq!(m.harvest_detailed(1)?, Adjustment::Loss(2));
+
+        let sum: u128 = (1..=3)
+            .map(|id| m.position(id).expect("position must exist").principal)
+            .sum();
+        assert_eq!(sum, 1);
+        assert_eq!(m.total_principal(), sum);
+        Ok(())
+    }
+
+    #[test]
+    fn total_loss_wipes_the_books() -> Result<(), YieldError> {
+        let mut m = YieldManager::new(StaticProtocol::default());
+        m.deposit(1, 1_000, 0)?;
+
+        m.protocol.value = 0;
+        assert_eq!(m.harvest_detailed(1)?, Adjustment::Loss(1_000));
+        assert_eq!(m.total_principal(), 0);
+        assert_eq!(m.outstanding_yield(), 0);
+        assert_eq!(m.unallocated(), 0);
+        assert_eq!(m.realized_losses(), 1_000);
+        Ok(())
+    }
+
+    #[test]
+    fn loss_is_recognised_once() -> Result<(), YieldError> {
+        let mut m = YieldManager::new(StaticProtocol::default());
+        m.deposit(1, 1_000, 0)?;
+        m.protocol.value = 900;
+
+        assert_eq!(m.harvest_detailed(1)?, Adjustment::Loss(100));
+        assert_eq!(m.harvest_detailed(2)?, Adjustment::None);
+        assert_eq!(m.realized_losses(), 100);
+        Ok(())
+    }
+
+    #[test]
+    fn claim_after_value_drop_writes_off_unpaid_yield() -> Result<(), YieldError> {
         let mut m = YieldManager::new(StaticProtocol::default());
         m.deposit(1, 1_000, 0)?;
         m.protocol.value = 1_050;
         m.harvest(1)?;
 
+        // The protocol falls well below the books. The harvest inside the
+        // claim writes off the unpaid 50 of yield, then 970 of principal.
         m.protocol.value = 30;
         assert_eq!(
             m.claim_yield(1, 50, 2),
-            Err(YieldError::InsufficientLiquidity)
+            Err(YieldError::InsufficientYield)
         );
-        // The failed claim leaves the position and the outstanding total alone.
-        assert_eq!(m.pending_yield(1)?, 50);
-        assert_eq!(
-            m.position(1).expect("position must exist after deposit").claimed,
-            0
-        );
-        assert_eq!(m.outstanding_yield(), 50);
+        let position = m.position(1).expect("position must exist");
+        assert_eq!(position.principal, 30);
+        assert_eq!(position.accrued, 0);
+        assert_eq!(position.claimed, 0);
+        assert_eq!(m.outstanding_yield(), 0);
+        assert_eq!(m.realized_losses(), 1_020);
         Ok(())
     }
 
@@ -637,11 +1000,68 @@ mod tests {
     }
 
     #[test]
-    fn harvest_reports_overflow_when_index_delta_overflows() {
+    fn harvest_caps_gain_at_extreme_protocol_value() -> Result<(), YieldError> {
+        let mut m = YieldManager::new(StaticProtocol::default());
+        m.deposit(1, 1_000, 0)?;
+        m.protocol.value = u128::MAX;
+
+        let recorded = m.harvest(1)?;
+        assert_eq!(recorded, MAX_HARVEST_GAIN);
+        assert_eq!(m.outstanding_yield(), MAX_HARVEST_GAIN);
+
+        // The rest of the gain is deferred, not dropped: the next harvest
+        // records more of it.
+        assert!(m.harvest(2)? > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn deposits_withdrawals_and_claims_proceed_when_harvest_fails() -> Result<(), YieldError> {
+        let mut m = YieldManager::new(FlakyProtocol::default());
+        m.deposit(1, 1_000, 0)?;
+        m.protocol.inner.value = 1_100;
+        assert_eq!(m.harvest(1)?, 100);
+
+        m.protocol.fail_value = true;
+        assert_eq!(m.harvest(2), Err(YieldError::Overflow));
+
+        m.deposit(2, 500, 2)?;
+        m.withdraw(1, 200, 2)?;
+        // The claim uses the yield settled at the last recognised index.
+        assert_eq!(m.claim_yield(1, 100, 2)?, 100);
+
+        assert_eq!(m.total_principal(), 1_300);
+        assert_eq!(m.outstanding_yield(), 0);
+        assert_eq!(m.protocol.inner.value, 1_300);
+        Ok(())
+    }
+
+    #[test]
+    fn index_never_overflows_across_repeated_harvests() -> Result<(), YieldError> {
         let mut m = YieldManager::new(StaticProtocol::default());
         m.deposit(1, 1, 0)?;
         m.protocol.value = u128::MAX;
-        assert_eq!(m.harvest(1), Err(YieldError::Overflow));
-        Ok::<(), YieldError>(())
+
+        // The first harvest uses most of the index room. Later harvests must
+        // be capped by what is left, and must not fail.
+        for now in 1..=5 {
+            m.harvest(now)?;
+        }
+        assert_eq!(m.outstanding_yield(), MAX_HARVEST_GAIN);
+        Ok(())
+    }
+
+    #[test]
+    fn mul_div_floor_handles_products_wider_than_u128() {
+        assert_eq!(mul_div_floor(u128::MAX, u128::MAX, u128::MAX), Ok(u128::MAX));
+        assert_eq!(mul_div_floor(u128::MAX, u128::MAX - 1, u128::MAX), Ok(u128::MAX - 1));
+        assert_eq!(mul_div_floor(1 << 100, 1 << 100, 1 << 100), Ok(1 << 100));
+        assert_eq!(mul_div_floor(3, 5, 2), Ok(7));
+    }
+
+    #[test]
+    fn mul_div_floor_rejects_zero_divisor_and_unrepresentable_quotients() {
+        assert_eq!(mul_div_floor(1, 1, 0), Err(YieldError::Overflow));
+        assert_eq!(mul_div_floor(u128::MAX, 2, 1), Err(YieldError::Overflow));
     }
 }

@@ -103,10 +103,20 @@ impl TtlVaultContract {
         Ok(())
     }
 
-    /// Executes a scheduled withdrawal if conditions are met. Anyone can call.
-    pub fn execute_scheduled_withdrawal(env: Env, vault_id: u64) -> Result<(), ContractError> {
+    /// Executes a scheduled withdrawal if conditions are met.
+    ///
+    /// Only the vault owner or the payout recipient (the delegated beneficiary,
+    /// or the vault beneficiary when no delegate is set) may call this. Issue #1058.
+    pub fn execute_scheduled_withdrawal(
+        env: Env,
+        vault_id: u64,
+        caller: Address,
+    ) -> Result<(), ContractError> {
         Self::assert_not_paused(&env);
         let mut vault = Self::load_vault(&env, vault_id);
+        let payout_recipient =
+            Self::get_delegated_beneficiary(&env, vault_id).unwrap_or(vault.beneficiary.clone());
+        Self::assert_payout_caller(&vault, &caller, &payout_recipient)?;
 
         let key = DataKey::WithdrawalSchedule(vault_id);
         let mut schedule = env
@@ -953,6 +963,7 @@ impl TtlVaultContract {
         proposal_id: u64,
         caller: Address,
     ) -> Result<(), ContractError> {
+        Self::assert_not_paused(&env);
         caller.require_auth();
         let vault = Self::load_vault(&env, vault_id);
         if caller != vault.owner {
@@ -2749,9 +2760,40 @@ impl TtlVaultContract {
             return Err(ContractError::AuctionEnded);
         }
 
-        if bid_amount < auction.minimum_bid {
+        if bid_amount <= 0 || bid_amount < auction.minimum_bid {
             return Err(ContractError::InvalidAmount);
         }
+
+        // A desired allocation must be a non-zero share of the whole vault.
+        if desired_allocation_bps == 0 || desired_allocation_bps > 10_000 {
+            return Err(ContractError::InvalidBps);
+        }
+
+        // Issue #1069: a winning bid is written into the vault's beneficiary split at
+        // finalisation, so the bidder must already be an eligible beneficiary.
+        let vault = Self::try_load_vault(&env, vault_id).ok_or(ContractError::VaultNotFound)?;
+        if bidder == vault.owner {
+            return Err(ContractError::InvalidBeneficiary);
+        }
+        if !aml::check_compliance(&env, &bidder) {
+            return Err(ContractError::AmlFlaggedAddress);
+        }
+        let already_listed = vault.beneficiaries.iter().any(|e| e.address == bidder);
+        if !already_listed && vault.beneficiaries.len() >= MAX_BENEFICIARIES {
+            return Err(ContractError::BeneficiaryCapacityExceeded);
+        }
+
+        // Issue #1070: bound the bid list so storage and reads stay bounded.
+        let max_bids = Self::get_max_auction_bids(env.clone());
+        if auction.bids.len() >= max_bids {
+            return Err(ContractError::AuctionBidLimitReached);
+        }
+
+        // Escrow the bid up front so that a winner can be charged and losing
+        // bidders can be refunded at finalization. A bid the bidder cannot
+        // fund fails the transfer and reverts the whole call.
+        let token_client = token::Client::new(&env, &vault.token_address);
+        token_client.transfer(&bidder, &env.current_contract_address(), &bid_amount);
 
         let bid = BeneficiaryAuctionBid {
             auction_id: auction.auction_id,
@@ -2785,6 +2827,12 @@ impl TtlVaultContract {
             .get::<_, BeneficiaryAuction>(&DataKey::BeneficiaryAuction(vault_id))
             .ok_or(ContractError::AuctionNotFound)?;
 
+        // One-shot: a second call must not re-run winner selection or re-apply
+        // the allocation (Issue #1068).
+        if auction.finalized {
+            return Err(ContractError::AuctionAlreadyFinalized);
+        }
+
         let now = env.ledger().timestamp() as u64;
         if now < auction.end_time {
             return Err(ContractError::AuctionNotEnded);
@@ -2798,23 +2846,50 @@ impl TtlVaultContract {
             return Ok(());
         }
 
-        // Find highest bidder
-        let winner_idx = auction
-            .bids
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, bid)| bid.bid_amount)
-            .map(|(idx, _)| idx)
-            .ok_or(ContractError::AuctionNotFound)?;
+        // Highest bid wins. Equal bids are settled in favour of the earliest
+        // bid: a later bid only replaces the current leader if it is strictly
+        // higher. (`Iterator::max_by_key` would return the last maximal element.)
+        let mut leading: Option<(usize, BeneficiaryAuctionBid)> = None;
+        for (idx, bid) in auction.bids.iter().enumerate() {
+            let is_new_leader = match &leading {
+                Some((_, current)) => bid.bid_amount > current.bid_amount,
+                None => true,
+            };
+            if is_new_leader {
+                leading = Some((idx, bid));
+            }
+        }
+        let (winner_idx, leading_bid) = leading.ok_or(ContractError::AuctionNotFound)?;
+        let winner = leading_bid.bidder;
 
-        let winner = auction
-            .bids
-            .get(winner_idx.try_into().unwrap())
-            .unwrap()
-            .bidder
-            .clone();
+        // Issue #1069: the winning allocation takes effect on the vault's split.
+        // The new split is fully computed (and validated) before any write, so a
+        // failure leaves both the vault and the auction untouched.
+        let mut vault = Self::try_load_vault(&env, vault_id).ok_or(ContractError::VaultNotFound)?;
+        if vault.status != ReleaseStatus::Locked {
+            return Err(ContractError::AlreadyReleased);
+        }
+        let split =
+            Self::apply_auction_allocation(&env, &vault, &winner, auction.total_allocation_bps)?;
+
+        vault.beneficiaries = split.clone();
+        Self::save_vault(&env, vault_id, &vault);
+
         auction.winner = Some(winner.clone());
         auction.finalized = true;
+
+        // Settle escrow: the winning bid is paid to the vault owner, every other
+        // bid is refunded to its bidder.
+        let token_client = token::Client::new(&env, &vault.token_address);
+        let contract_address = env.current_contract_address();
+        for (idx, bid) in auction.bids.iter().enumerate() {
+            let recipient = if idx == winner_idx {
+                vault.owner.clone()
+            } else {
+                bid.bidder.clone()
+            };
+            token_client.transfer(&contract_address, &recipient, &bid.bid_amount);
+        }
 
         env.storage()
             .persistent()
@@ -2825,6 +2900,8 @@ impl TtlVaultContract {
             VAULT_TTL_LEDGERS,
         );
 
+        env.events()
+            .publish((SET_BENEFICIARIES_TOPIC, vault_id), split);
         env.events()
             .publish((AUCTION_FINALIZED_TOPIC, vault_id), winner);
         Ok(())

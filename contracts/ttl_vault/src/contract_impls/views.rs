@@ -332,12 +332,16 @@ impl TtlVaultContract {
             .unwrap_or(Vec::new(&env))
     }
 
+
+
     pub fn get_veto_release_condition(env: Env, vault_id: u64) -> bool {
         env.storage()
             .persistent()
             .get(&DataKey::BeneficiaryReleaseConditionVeto(vault_id))
             .unwrap_or(false)
     }
+
+
 
     /// Gets the beneficiary status for a vault - Issue #397
     ///
@@ -382,6 +386,7 @@ impl TtlVaultContract {
             .unwrap_or(0)
     }
 
+
     /// Get beneficiary-specific vesting schedule - Issue #525
     pub fn get_beneficiary_vesting(
         env: Env,
@@ -391,6 +396,36 @@ impl TtlVaultContract {
         env.storage()
             .persistent()
             .get(&DataKey::BeneficiaryVestingSchedule(vault_id, beneficiary))
+    }
+
+
+
+
+    /// Sets the maximum number of bids a beneficiary auction may hold - Issue #1070.
+    ///
+    /// Admin-only. Applies to bids placed after the change; existing bids are kept.
+    /// A value of 0 is rejected, since it would make every auction unbiddable.
+    pub fn set_max_auction_bids(env: Env, limit: u32) -> Result<(), ContractError> {
+        Self::require_admin(&env);
+        if limit == 0 {
+            return Err(ContractError::InvalidAmount);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::MaxAuctionBids, &limit);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_LEDGERS);
+        env.events().publish((AUCTION_BID_CAP_TOPIC,), limit);
+        Ok(())
+    }
+
+    /// Returns the maximum number of bids per beneficiary auction - Issue #1070.
+    pub fn get_max_auction_bids(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::MaxAuctionBids)
+            .unwrap_or(DEFAULT_MAX_AUCTION_BIDS)
     }
 
     /// Get beneficiary auction - Issue #527
@@ -407,6 +442,80 @@ impl TtlVaultContract {
             .get::<_, BeneficiaryAuction>(&DataKey::BeneficiaryAuction(vault_id))
             .map_or_else(|| vec![&env], |a| a.bids)
     }
+
+
+    /// Computes a vault's beneficiary split after a beneficiary auction is won - Issue #1069.
+    ///
+    /// The winner receives `alloc_bps`. Each existing beneficiary keeps its share of the
+    /// remaining `10_000 - alloc_bps`, scaled with floor division. The rounding remainder
+    /// goes to the winner, so the result always sums to exactly 10_000. A vault with no
+    /// explicit split is treated as 100% to its primary beneficiary. If the winner is
+    /// already in the split, their share is merged into their existing entry.
+    ///
+    /// Pure computation: nothing is written, so callers can fail without side effects.
+    fn apply_auction_allocation(
+        env: &Env,
+        vault: &Vault,
+        winner: &Address,
+        alloc_bps: u32,
+    ) -> Result<Vec<BeneficiaryEntry>, ContractError> {
+        if alloc_bps == 0 || alloc_bps > 10_000 {
+            return Err(ContractError::InvalidBps);
+        }
+
+        let base: Vec<BeneficiaryEntry> = if vault.beneficiaries.is_empty() {
+            let mut primary_only = Vec::new(env);
+            primary_only.push_back(BeneficiaryEntry {
+                address: vault.beneficiary.clone(),
+                bps: 10_000,
+                minimum_threshold: 0,
+            });
+            primary_only
+        } else {
+            vault.beneficiaries.clone()
+        };
+
+        let base_total: u32 = base.iter().map(|e| e.bps).sum();
+        if base_total != 10_000 {
+            return Err(ContractError::InvalidBps);
+        }
+
+        let retained_bps = 10_000 - alloc_bps;
+        // Both factors are <= 10_000, so the product fits in u32.
+        let scale = |bps: u32| -> u32 { bps * retained_bps / 10_000 };
+        let distributed: u32 = base.iter().map(|e| scale(e.bps)).sum();
+        let winner_share = alloc_bps + (retained_bps - distributed);
+
+        let mut split: Vec<BeneficiaryEntry> = Vec::new(env);
+        let mut winner_listed = false;
+        for entry in base.iter() {
+            let mut bps = scale(entry.bps);
+            if entry.address == *winner {
+                winner_listed = true;
+                bps += winner_share;
+            }
+            if bps > 0 {
+                split.push_back(BeneficiaryEntry {
+                    address: entry.address,
+                    bps,
+                    minimum_threshold: entry.minimum_threshold,
+                });
+            }
+        }
+        if !winner_listed {
+            split.push_back(BeneficiaryEntry {
+                address: winner.clone(),
+                bps: winner_share,
+                minimum_threshold: 0,
+            });
+        }
+
+        if split.len() > MAX_BENEFICIARIES {
+            return Err(ContractError::BeneficiaryCapacityExceeded);
+        }
+        Ok(split)
+    }
+
 
     /// Gets passkey expiry timestamp - Issue #396
     ///
@@ -553,6 +662,8 @@ impl TtlVaultContract {
 
     // ── Beneficiary Anonymity (ZK commitment) ────────────────────────────────
 
+
+
     /// Returns the beneficiary commitment for a vault, if one exists.
     pub fn get_beneficiary_commitment(env: Env, vault_id: u64) -> Option<BeneficiaryCommitment> {
         env.storage()
@@ -575,6 +686,8 @@ impl TtlVaultContract {
     }
 
     // ── Issue: TTL Borrowing ──────────────────────────────────────────────────
+
+
 
     /// Returns the active TTL borrow record for a vault, if any.
     pub fn get_ttl_borrow(env: Env, borrower_vault_id: u64) -> Option<TtlBorrowRecord> {
@@ -616,4 +729,47 @@ impl TtlVaultContract {
             .get(&DataKey::CheckInGeoLog(vault_id))
             .unwrap_or_else(|| Vec::new(&env))
     }
+}
+
+/// Cumulative amount a beneficiary schedule has vested after `installments`
+/// installments have unlocked. The final installment settles the full
+/// allocation, so per-installment integer-division dust is paid out exactly once
+/// and never exceeds `total_amount` (Issue #1060).
+fn vested_due(schedule: &BeneficiaryVestingSchedule, installments: u32) -> i128 {
+    if installments >= schedule.num_installments {
+        schedule.total_amount
+    } else {
+        let per_installment = schedule.total_amount / (schedule.num_installments as i128);
+        per_installment * (installments as i128)
+    }
+}
+
+/// Returns the share of a vault's balance allocated to `beneficiary` when a
+/// beneficiary-specific vesting schedule is created (Issue #1060).
+///
+/// - With no multi-beneficiary split, only the vault's primary beneficiary is
+///   allocated the full balance.
+/// - With a split, the beneficiary receives their basis-point share of the balance.
+/// - Addresses outside the vault's beneficiaries are allocated nothing.
+fn beneficiary_allocation(
+    vault: &types::Vault,
+    beneficiary: &Address,
+) -> Result<i128, ContractError> {
+    if vault.beneficiaries.is_empty() {
+        return Ok(if *beneficiary == vault.beneficiary {
+            vault.balance
+        } else {
+            0
+        });
+    }
+    for entry in vault.beneficiaries.iter() {
+        if entry.address == *beneficiary {
+            return vault
+                .balance
+                .checked_mul(entry.bps as i128)
+                .map(|scaled| scaled / 10_000)
+                .ok_or(ContractError::InvalidAmount);
+        }
+    }
+    Ok(0)
 }

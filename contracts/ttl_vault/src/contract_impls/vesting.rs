@@ -1,5 +1,44 @@
 #[contractimpl]
 impl TtlVaultContract {
+    /// Pays `amount` out to a vault's beneficiaries.
+    ///
+    /// A vault without a beneficiary list pays the whole amount to
+    /// `vault.beneficiary`. Otherwise `amount` is split by each entry's bps, and
+    /// the last entry takes the rounding remainder. Zero shares are not
+    /// transferred. `on_payout` receives every recipient and its share after
+    /// that recipient's transfer, so each claim path can emit its own event.
+    fn pay_installment_to_beneficiaries(
+        env: &Env,
+        vault: &Vault,
+        amount: i128,
+        on_payout: &mut dyn FnMut(&Address, i128),
+    ) {
+        let token_client = token::Client::new(env, &vault.token_address);
+
+        if vault.beneficiaries.is_empty() {
+            crate::aml::require_compliant(env, &vault.beneficiary);
+            token_client.transfer(&env.current_contract_address(), &vault.beneficiary, &amount);
+            on_payout(&vault.beneficiary, amount);
+            return;
+        }
+
+        let mut distributed: i128 = 0;
+        let last_idx = vault.beneficiaries.len() - 1;
+        for (i, entry) in vault.beneficiaries.iter().enumerate() {
+            let share = if i as u32 == last_idx {
+                amount - distributed
+            } else {
+                amount * (entry.bps as i128) / 10_000
+            };
+            if share > 0 {
+                crate::aml::require_compliant(env, &entry.address);
+                token_client.transfer(&env.current_contract_address(), &entry.address, &share);
+            }
+            distributed += share;
+            on_payout(&entry.address, share);
+        }
+    }
+
     // --- Task 5: vesting schedules ---
 
     /// Attaches a vesting schedule to a vault.
@@ -158,6 +197,7 @@ impl TtlVaultContract {
         schedule_id: u32,
         caller: Address,
     ) -> Result<(), ContractError> {
+        Self::assert_not_paused(&env);
         caller.require_auth();
         let mut vault = Self::load_vault(&env, vault_id);
         if caller != vault.owner {
@@ -519,9 +559,14 @@ impl TtlVaultContract {
     /// * `ContractError::NothingToClaimYet` - If no new installments are available
     /// * `ContractError::VestingAlreadyComplete` - If all installments have been claimed
     /// * `ContractError::InsufficientBalance` - If vault balance is insufficient
-    pub fn claim_vested_installment(env: Env, vault_id: u64) -> Result<i128, ContractError> {
+    pub fn claim_vested_installment(
+        env: Env,
+        vault_id: u64,
+        caller: Address,
+    ) -> Result<i128, ContractError> {
         Self::assert_not_paused(&env);
         let mut vault = Self::load_vault(&env, vault_id);
+        Self::assert_payout_caller(&vault, &caller, &vault.beneficiary)?;
 
         // Cannot claim from cancelled vault
         if vault.status == ReleaseStatus::Cancelled {
@@ -678,36 +723,15 @@ impl TtlVaultContract {
         if vault.balance < amount {
             return Err(ContractError::InsufficientBalance);
         }
+        // Issue #1053: the vault's spending limit caps every release path.
+        Self::ensure_within_spending_limit(&vault, amount)?;
 
-        let token_client = token::Client::new(&env, &vault.token_address);
-
-        if vault.beneficiaries.is_empty() {
-            crate::aml::require_compliant(&env, &vault.beneficiary);
-            token_client.transfer(&env.current_contract_address(), &vault.beneficiary, &amount);
+        Self::pay_installment_to_beneficiaries(&env, &vault, amount, &mut |recipient, share| {
             env.events().publish(
                 (CLAIM_VEST_TOPIC, vault_id),
-                (vault.beneficiary.clone(), amount, unlocked),
+                (recipient.clone(), share, unlocked),
             );
-        } else {
-            let mut distributed: i128 = 0;
-            let last_idx = vault.beneficiaries.len() - 1;
-            for (i, entry) in vault.beneficiaries.iter().enumerate() {
-                let share = if i as u32 == last_idx {
-                    amount - distributed
-                } else {
-                    amount * (entry.bps as i128) / 10_000
-                };
-                if share > 0 {
-                    crate::aml::require_compliant(&env, &entry.address);
-                    token_client.transfer(&env.current_contract_address(), &entry.address, &share);
-                }
-                distributed += share;
-                env.events().publish(
-                    (CLAIM_VEST_TOPIC, vault_id),
-                    (entry.address.clone(), share, unlocked),
-                );
-            }
-        }
+        });
 
         vault.balance -= amount;
         schedule.claimed_installments = unlocked;
@@ -1613,9 +1637,14 @@ impl TtlVaultContract {
     /// * `ContractError::MilestoneVestingNotFound` - If no milestone vesting schedule exists
     /// * `ContractError::NoClaimableMilestones` - If no milestones are ready to claim
     /// * `ContractError::InsufficientBalance` - If vault balance is insufficient
-    pub fn claim_milestone_installments(env: Env, vault_id: u64) -> Result<i128, ContractError> {
+    pub fn claim_milestone_installments(
+        env: Env,
+        vault_id: u64,
+        caller: Address,
+    ) -> Result<i128, ContractError> {
         Self::assert_not_paused(&env);
         let mut vault = Self::load_vault(&env, vault_id);
+        Self::assert_payout_caller(&vault, &caller, &vault.beneficiary)?;
 
         if vault.status != ReleaseStatus::Released {
             return Err(ContractError::AlreadyReleased);
@@ -1670,47 +1699,18 @@ impl TtlVaultContract {
         }
 
         // Distribute to beneficiaries
-        let token_client = token::Client::new(&env, &vault.token_address);
-
-        if vault.beneficiaries.is_empty() {
-            crate::aml::require_compliant(&env, &vault.beneficiary);
-            token_client.transfer(
-                &env.current_contract_address(),
-                &vault.beneficiary,
-                &total_claimable,
-            );
-            env.events().publish(
-                (MILESTONE_CLAIM_TOPIC, vault_id),
-                (
-                    vault.beneficiary.clone(),
-                    total_claimable,
-                    schedule.claimed_amount + total_claimable,
-                ),
-            );
-        } else {
-            let mut distributed: i128 = 0;
-            let last_idx = vault.beneficiaries.len() - 1;
-            for (i, entry) in vault.beneficiaries.iter().enumerate() {
-                let share = if i as u32 == last_idx {
-                    total_claimable - distributed
-                } else {
-                    total_claimable * (entry.bps as i128) / 10_000
-                };
-                if share > 0 {
-                    crate::aml::require_compliant(&env, &entry.address);
-                    token_client.transfer(&env.current_contract_address(), &entry.address, &share);
-                }
-                distributed += share;
+        let claimed_total = schedule.claimed_amount + total_claimable;
+        Self::pay_installment_to_beneficiaries(
+            &env,
+            &vault,
+            total_claimable,
+            &mut |recipient, share| {
                 env.events().publish(
                     (MILESTONE_CLAIM_TOPIC, vault_id),
-                    (
-                        entry.address.clone(),
-                        share,
-                        schedule.claimed_amount + total_claimable,
-                    ),
+                    (recipient.clone(), share, claimed_total),
                 );
-            }
-        }
+            },
+        );
 
         // Update state
         vault.balance -= total_claimable;
@@ -1767,6 +1767,7 @@ impl TtlVaultContract {
         if interval == 0 || num_installments == 0 {
             return Err(ContractError::InvalidAmount);
         }
+        let total_amount = beneficiary_allocation(&vault, &beneficiary)?;
         let schedule = BeneficiaryVestingSchedule {
             beneficiary: beneficiary.clone(),
             vault_id,
@@ -1774,7 +1775,7 @@ impl TtlVaultContract {
             interval,
             num_installments,
             claimed_installments: 0,
-            total_amount: vault.balance,
+            total_amount,
             cliff_period,
         };
         env.storage().persistent().set(
@@ -1794,11 +1795,15 @@ impl TtlVaultContract {
     }
 
     /// Claim available vesting installments for a specific beneficiary - Issue #525
+    ///
+    /// Only the beneficiary may claim their own schedule (Issue #1059).
     pub fn claim_beneficiary_vesting(
         env: Env,
         vault_id: u64,
         beneficiary: Address,
     ) -> Result<i128, ContractError> {
+        Self::assert_not_paused(&env);
+        beneficiary.require_auth();
         let mut vault = Self::load_vault(&env, vault_id);
         if vault.status != ReleaseStatus::Released {
             return Err(ContractError::AlreadyReleased);
@@ -1825,13 +1830,12 @@ impl TtlVaultContract {
             return Err(ContractError::NothingToClaimYet);
         }
 
-        let per_installment = schedule.total_amount / (schedule.num_installments as i128);
-        let new_claims = available_installments - schedule.claimed_installments;
-        let mut amount = per_installment * (new_claims as i128);
-
-        if available_installments == schedule.num_installments {
-            amount = vault.balance;
-        }
+        // Payout is the difference between the cumulative amount due after this
+        // claim and the cumulative amount already paid. The final installment
+        // pays out the remainder of the beneficiary's own allocation (never the
+        // whole vault balance) - Issue #1060.
+        let amount = vested_due(&schedule, available_installments)
+            - vested_due(&schedule, schedule.claimed_installments);
 
         if amount <= 0 || amount > vault.balance {
             return Err(ContractError::InvalidAmount);

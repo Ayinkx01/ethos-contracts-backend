@@ -790,6 +790,7 @@ impl TtlVaultContract {
     /// * Panics if vault has no staking or yield distribution configured
     /// * Panics if the vault owner has not authorized distribution
     pub fn distribute_yield(env: Env, vault_id: u64) {
+        Self::assert_not_paused(&env);
         let mut vault = Self::load_vault(&env, vault_id);
         vault.owner.require_auth();
 
